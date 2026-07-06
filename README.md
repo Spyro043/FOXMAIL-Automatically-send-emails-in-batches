@@ -42,6 +42,11 @@
 - `info@abc.com` 会识别为 `ABC company`
 - `john.smith@abc.com` 会识别为 `John Smith`
 
+如果 Excel 里的姓名是英文完整姓名，程序会自动使用更适合作为邮件称呼的 first name：
+
+- `Jonas Ericson-Nihlstorp` 会识别为 `Jonas`
+- `Dmitri Kondakov` 会识别为 `Dmitri`
+
 称呼和主题中可以使用 `{姓名}`、`{邮箱}`，也可以使用 Excel 表头作为占位符，例如 `{公司}`。
 
 ## 重要说明

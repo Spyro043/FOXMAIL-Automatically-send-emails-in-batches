@@ -34,6 +34,10 @@ GENERIC_MAILBOX_NAMES = {
     "order",
     "orders",
     "postmaster",
+    "production",
+    "procurement",
+    "purchase",
+    "purchasing",
     "sales",
     "service",
     "support",
@@ -59,6 +63,27 @@ FREE_MAIL_DOMAINS = {
 SECOND_LEVEL_SUFFIXES = {"co", "com", "net", "org", "gov", "edu", "ac"}
 GITHUB_REPO_URL = "https://github.com/Spyro043/FOXMAIL-Automatically-send-emails-in-batches"
 AUTHOR_NAME = "Spyro043"
+COMPANY_NAME_HINTS = {
+    "ag",
+    "as",
+    "bv",
+    "co",
+    "company",
+    "corp",
+    "corporation",
+    "gmbh",
+    "group",
+    "inc",
+    "limited",
+    "llc",
+    "ltd",
+    "oy",
+    "plc",
+    "pte",
+    "sarl",
+    "spa",
+}
+NAME_PREFIXES = {"dr", "mr", "mrs", "ms", "miss", "prof"}
 
 
 def resource_path(relative_path):
@@ -274,6 +299,39 @@ def infer_name_from_email(email):
         return f"{domain_display} company"
 
     return local_display or email.split("@")[0]
+
+
+def first_name_from_person_name(full_name):
+    cleaned = re.sub(r"\s+", " ", (full_name or "").strip())
+    if not cleaned:
+        return ""
+    if re.search(r"[\u4e00-\u9fff]", cleaned):
+        return cleaned
+
+    lowered_words = {word.strip(".,").lower() for word in cleaned.split()}
+    if lowered_words & COMPANY_NAME_HINTS:
+        return cleaned
+
+    if "," in cleaned:
+        parts = [part.strip() for part in cleaned.split(",") if part.strip()]
+        if len(parts) >= 2:
+            cleaned = parts[1]
+
+    words = [word.strip() for word in cleaned.split() if word.strip()]
+    while words and words[0].strip(".").lower() in NAME_PREFIXES:
+        words.pop(0)
+    if not words:
+        return cleaned
+    return words[0].strip(",")
+
+
+def salutation_name_from_contact(raw_name, email):
+    cleaned = re.sub(r"\s+", " ", (raw_name or "").strip())
+    if not cleaned:
+        return infer_name_from_email(email)
+    if cleaned.lower().strip(".,") in GENERIC_MAILBOX_NAMES:
+        return infer_name_from_email(email)
+    return first_name_from_person_name(cleaned)
 
 
 def template_fields(template):
@@ -494,7 +552,7 @@ class BulkMailerApp:
         for index, row in enumerate(self.rows):
             email = row.get(email_col, "").strip()
             is_valid = bool(EMAIL_RE.match(email))
-            name = row.get(name_col, "").strip() or (infer_name_from_email(email) if is_valid else "")
+            name = salutation_name_from_contact(row.get(name_col, ""), email) if is_valid else ""
             selected = "✓" if index in self.selected_indices and is_valid else ""
             status = "有效" if is_valid else "无效邮箱"
             self.preview.insert("", END, iid=str(index), values=(selected, index + 2, name, email, status))
@@ -579,7 +637,7 @@ class BulkMailerApp:
             email = row.get(email_col, "").strip()
             if not EMAIL_RE.match(email):
                 continue
-            name = row.get(name_col, "").strip() or infer_name_from_email(email)
+            name = salutation_name_from_contact(row.get(name_col, ""), email)
             contacts.append((row, email, name))
         return contacts
 
