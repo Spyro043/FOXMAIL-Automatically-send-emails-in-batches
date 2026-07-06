@@ -1,5 +1,6 @@
 import csv
 import ctypes
+import ctypes.wintypes
 import html
 import os
 import re
@@ -450,6 +451,93 @@ def send_ctrl_v():
     return True
 
 
+def find_compose_window(subject):
+    if sys.platform != "win32":
+        return None
+
+    user32 = ctypes.windll.user32
+    user32.EnumWindows.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    user32.EnumWindows.restype = ctypes.c_bool
+    user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+    user32.IsWindowVisible.restype = ctypes.c_bool
+    user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    subject_matches = []
+    fallback_matches = []
+    subject = (subject or "").strip().lower()
+
+    @ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    def enum_proc(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buffer = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buffer, length + 1)
+        title = buffer.value
+        lowered = title.lower()
+        is_compose = "写邮件" in title or "compose" in lowered or "foxmail" in lowered
+        has_subject = subject and subject in lowered
+        if is_compose and has_subject:
+            subject_matches.append(hwnd)
+        elif is_compose and "写邮件" in title:
+            fallback_matches.append(hwnd)
+        return True
+
+    user32.EnumWindows(enum_proc, None)
+    if subject_matches:
+        return subject_matches[-1]
+    return fallback_matches[-1] if fallback_matches else None
+
+
+def click_window_body(hwnd):
+    if sys.platform != "win32" or not hwnd:
+        return False
+
+    user32 = ctypes.windll.user32
+    user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+    user32.GetWindowRect.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.wintypes.RECT)]
+    user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
+    user32.mouse_event.argtypes = [ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint, ctypes.c_void_p]
+
+    rect = ctypes.wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        return False
+    width = max(1, rect.right - rect.left)
+    height = max(1, rect.bottom - rect.top)
+    x = rect.left + min(max(45, int(width * 0.04)), width - 20)
+    y = rect.top + min(max(290, int(height * 0.38)), height - 80)
+
+    user32.ShowWindow(hwnd, 9)
+    user32.SetForegroundWindow(hwnd)
+    time.sleep(0.25)
+    user32.SetCursorPos(x, y)
+    user32.mouse_event(0x0002, 0, 0, 0, None)
+    user32.mouse_event(0x0004, 0, 0, 0, None)
+    time.sleep(0.2)
+    return True
+
+
+def paste_into_compose_window(subject, wait_seconds):
+    deadline = time.time() + max(0.5, wait_seconds)
+    hwnd = None
+    while time.time() < deadline:
+        hwnd = find_compose_window(subject)
+        if hwnd:
+            break
+        time.sleep(0.2)
+    if hwnd:
+        click_window_body(hwnd)
+    else:
+        time.sleep(max(0.5, wait_seconds))
+    return send_ctrl_v()
+
+
 class DefaultDict(dict):
     def __missing__(self, key):
         return "{" + key + "}"
@@ -466,6 +554,7 @@ class BulkMailerApp:
         self.email_column = StringVar()
         self.name_column = StringVar()
         self.delay_seconds = StringVar(value="2")
+        self.paste_wait_seconds = StringVar(value="2.5")
         self.subject = StringVar(value="您好")
         self.salutation = StringVar(value="Dear {姓名},")
         self.range_start = StringVar()
@@ -510,6 +599,8 @@ class BulkMailerApp:
         self.name_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_preview())
         ttk.Label(options, text="每封间隔秒").pack(side=LEFT)
         ttk.Entry(options, textvariable=self.delay_seconds, width=6).pack(side=LEFT, padx=6)
+        ttk.Label(options, text="粘贴等待秒").pack(side=LEFT, padx=(8, 0))
+        ttk.Entry(options, textvariable=self.paste_wait_seconds, width=6).pack(side=LEFT, padx=6)
         ttk.Label(options, textvariable=self.selected_count_text, style="Count.TLabel").pack(side=RIGHT)
 
         editor = ttk.Frame(shell)
@@ -899,7 +990,8 @@ class BulkMailerApp:
         if not messagebox.askyesno(
             "确认生成邮件",
             f"将为 {len(contacts)} 个有效邮箱逐封打开邮件编辑窗口，并自动粘贴带格式正文。\n\n"
-            "请确认 Foxmail 已设为 Windows 默认邮件客户端。生成过程中不要切换窗口，以免粘贴到其他地方。",
+            "请确认 Foxmail 已设为 Windows 默认邮件客户端。生成过程中不要切换窗口，以免粘贴到其他地方。\n\n"
+            "如果你的电脑打开 Foxmail 较慢，可以把“粘贴等待秒”调大一些。",
         ):
             return
         try:
@@ -907,6 +999,11 @@ class BulkMailerApp:
         except ValueError:
             delay = 2.0
             self.delay_seconds.set("2")
+        try:
+            paste_wait = max(0.8, float(self.paste_wait_seconds.get()))
+        except ValueError:
+            paste_wait = 2.5
+            self.paste_wait_seconds.set("2.5")
         subject_template = self.subject.get()
         salutation_template = self.salutation.get().strip()
         body_content = self.body.get("1.0", END).strip()
@@ -914,12 +1011,12 @@ class BulkMailerApp:
         self.stop_requested = False
         self.worker = threading.Thread(
             target=self.send_worker,
-            args=(contacts, delay, subject_template, salutation_template, body_content, body_html_content),
+            args=(contacts, delay, paste_wait, subject_template, salutation_template, body_content, body_html_content),
             daemon=True,
         )
         self.worker.start()
 
-    def send_worker(self, contacts, delay, subject_template, salutation_template, body_content, body_html_content):
+    def send_worker(self, contacts, delay, paste_wait, subject_template, salutation_template, body_content, body_html_content):
         total = len(contacts)
         for index, (row, email, name) in enumerate(contacts, start=1):
             if self.stop_requested:
@@ -935,9 +1032,8 @@ class BulkMailerApp:
             except Exception:
                 webbrowser.open(url)
             if copied:
-                time.sleep(1.2)
-                send_ctrl_v()
-                self.log(f"已生成并粘贴 {index}/{total}：{email}")
+                paste_into_compose_window(subject, paste_wait)
+                self.log(f"已生成并尝试粘贴 {index}/{total}：{email}")
             else:
                 self.log(f"已生成 {index}/{total}：{email}；请手动粘贴正文")
             time.sleep(delay)
