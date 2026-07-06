@@ -57,6 +57,8 @@ FREE_MAIL_DOMAINS = {
     "yahoo",
 }
 SECOND_LEVEL_SUFFIXES = {"co", "com", "net", "org", "gov", "edu", "ac"}
+GITHUB_REPO_URL = "https://github.com/Spyro043/FOXMAIL-Automatically-send-emails-in-batches"
+AUTHOR_NAME = "Spyro043"
 
 
 def resource_path(relative_path):
@@ -305,8 +307,8 @@ class BulkMailerApp:
     def __init__(self, root):
         self.root = root
         self.root.title("Foxmail 批量邮件助手")
-        self.root.geometry("920x680")
-        self.root.minsize(820, 620)
+        self.root.geometry("1080x760")
+        self.root.minsize(980, 680)
 
         self.file_path = StringVar()
         self.email_column = StringVar()
@@ -314,72 +316,140 @@ class BulkMailerApp:
         self.delay_seconds = StringVar(value="2")
         self.subject = StringVar(value="您好")
         self.salutation = StringVar(value="Dear {姓名},")
+        self.range_start = StringVar()
+        self.range_end = StringVar()
+        self.selected_count_text = StringVar(value="已选择 0 / 0")
         self.headers = []
         self.rows = []
+        self.selected_indices = set()
+        self.last_clicked_index = None
         self.worker = None
         self.stop_requested = False
 
         self.build_ui()
 
     def build_ui(self):
-        top = Frame(self.root, padx=12, pady=10)
-        top.pack(fill=X)
-        Entry(top, textvariable=self.file_path).pack(side=LEFT, fill=X, expand=True)
-        Button(top, text="选择 Excel/CSV", command=self.choose_file).pack(side=RIGHT, padx=8)
+        self.configure_style()
 
-        options = Frame(self.root, padx=12)
-        options.pack(fill=X)
-        Label(options, text="邮箱列").pack(side=LEFT)
+        shell = ttk.Frame(self.root, padding=14)
+        shell.pack(fill=BOTH, expand=True)
+
+        header = ttk.Frame(shell)
+        header.pack(fill=X)
+        ttk.Label(header, text="Foxmail 批量邮件助手", style="Title.TLabel").pack(side=LEFT)
+        ttk.Label(header, text=f"Author: {AUTHOR_NAME}", style="Muted.TLabel").pack(side=RIGHT)
+
+        file_card = ttk.LabelFrame(shell, text="客户文件", padding=10)
+        file_card.pack(fill=X, pady=10)
+        ttk.Entry(file_card, textvariable=self.file_path).pack(side=LEFT, fill=X, expand=True)
+        ttk.Button(file_card, text="选择 Excel/CSV", command=self.choose_file).pack(side=RIGHT, padx=8)
+
+        options = ttk.Frame(shell)
+        options.pack(fill=X, pady=(0, 10))
+        ttk.Label(options, text="邮箱列").pack(side=LEFT)
         self.email_combo = ttk.Combobox(options, textvariable=self.email_column, state="readonly", width=18)
         self.email_combo.pack(side=LEFT, padx=8)
-        Label(options, text="姓名列").pack(side=LEFT)
+        self.email_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_preview())
+        ttk.Label(options, text="姓名列").pack(side=LEFT)
         self.name_combo = ttk.Combobox(options, textvariable=self.name_column, state="readonly", width=18)
         self.name_combo.pack(side=LEFT, padx=8)
-        Label(options, text="每封间隔秒").pack(side=LEFT)
-        Entry(options, textvariable=self.delay_seconds, width=6).pack(side=LEFT, padx=6)
+        self.name_combo.bind("<<ComboboxSelected>>", lambda _event: self.refresh_preview())
+        ttk.Label(options, text="每封间隔秒").pack(side=LEFT)
+        ttk.Entry(options, textvariable=self.delay_seconds, width=6).pack(side=LEFT, padx=6)
+        ttk.Label(options, textvariable=self.selected_count_text, style="Count.TLabel").pack(side=RIGHT)
 
-        subject_frame = Frame(self.root, padx=12, pady=10)
-        subject_frame.pack(fill=X)
-        Label(subject_frame, text="邮件主题").pack(anchor="w")
-        Entry(subject_frame, textvariable=self.subject).pack(fill=X, pady=4)
+        editor = ttk.Frame(shell)
+        editor.pack(fill=BOTH, expand=True)
 
-        salutation_frame = Frame(self.root, padx=12)
-        salutation_frame.pack(fill=X)
-        Label(salutation_frame, text="自动添加的开头称呼").pack(anchor="w")
-        Entry(salutation_frame, textvariable=self.salutation).pack(fill=X, pady=6)
-
-        body_frame = Frame(self.root, padx=12)
-        body_frame.pack(fill=BOTH, expand=True)
-        Label(body_frame, text="邮件正文内容（程序会自动在最前面加上 Dear 客户名；姓名为空时会从邮箱识别）").pack(anchor="w")
-        self.body = Text(body_frame, height=10, wrap="word")
+        left = ttk.LabelFrame(editor, text="邮件内容", padding=10)
+        left.pack(side=LEFT, fill=BOTH, expand=True, padx=(0, 10))
+        ttk.Label(left, text="邮件主题").pack(anchor="w")
+        ttk.Entry(left, textvariable=self.subject).pack(fill=X, pady=(4, 10))
+        ttk.Label(left, text="自动添加的开头称呼").pack(anchor="w")
+        ttk.Entry(left, textvariable=self.salutation).pack(fill=X, pady=(4, 10))
+        ttk.Label(left, text="正文内容").pack(anchor="w")
+        self.body = Text(left, height=12, wrap="word", relief="solid", borderwidth=1, padx=8, pady=8)
         self.body.pack(fill=BOTH, expand=True, pady=6)
         self.body.insert(
             "1.0",
             "这里填写您想发送给客户的邮件内容。\n\n祝好！",
         )
 
-        preview_frame = Frame(self.root, padx=12)
-        preview_frame.pack(fill=BOTH, expand=True)
-        Label(preview_frame, text="读取结果预览（姓名为空时显示自动识别后的称呼）").pack(anchor="w")
-        self.preview = ttk.Treeview(preview_frame, columns=("name", "email"), show="headings", height=7)
-        self.preview.heading("name", text="姓名")
+        right = ttk.LabelFrame(editor, text="客户选择", padding=10)
+        right.pack(side=RIGHT, fill=BOTH, expand=True)
+
+        select_bar = ttk.Frame(right)
+        select_bar.pack(fill=X, pady=(0, 8))
+        ttk.Button(select_bar, text="全选", command=self.select_all).pack(side=LEFT)
+        ttk.Button(select_bar, text="全不选", command=self.select_none).pack(side=LEFT, padx=6)
+        ttk.Label(select_bar, text="Excel 行号").pack(side=LEFT, padx=(10, 4))
+        ttk.Entry(select_bar, textvariable=self.range_start, width=6).pack(side=LEFT)
+        ttk.Label(select_bar, text="到").pack(side=LEFT, padx=4)
+        ttk.Entry(select_bar, textvariable=self.range_end, width=6).pack(side=LEFT)
+        ttk.Button(select_bar, text="选择范围", command=self.select_range).pack(side=LEFT, padx=6)
+
+        list_frame = ttk.Frame(right)
+        list_frame.pack(fill=BOTH, expand=True)
+        self.preview = ttk.Treeview(
+            list_frame,
+            columns=("selected", "excel_row", "name", "email", "status"),
+            show="headings",
+            selectmode="none",
+            height=12,
+        )
+        self.preview.heading("selected", text="发送")
+        self.preview.heading("excel_row", text="Excel行")
+        self.preview.heading("name", text="称呼")
         self.preview.heading("email", text="邮箱")
-        self.preview.column("name", width=160)
-        self.preview.column("email", width=260)
-        self.preview.pack(fill=BOTH, expand=True, pady=6)
+        self.preview.heading("status", text="状态")
+        self.preview.column("selected", width=54, anchor="center", stretch=False)
+        self.preview.column("excel_row", width=68, anchor="center", stretch=False)
+        self.preview.column("name", width=150)
+        self.preview.column("email", width=250)
+        self.preview.column("status", width=90, anchor="center", stretch=False)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.preview.yview)
+        self.preview.configure(yscrollcommand=scrollbar.set)
+        self.preview.pack(side=LEFT, fill=BOTH, expand=True)
+        scrollbar.pack(side=RIGHT, fill="y")
+        self.preview.bind("<Button-1>", self.on_preview_click)
 
-        action = Frame(self.root, padx=12, pady=4)
-        action.pack(fill=X)
-        Button(action, text="重新读取", command=self.load_file).pack(side=LEFT)
-        Button(action, text="预览第一封", command=self.preview_first).pack(side=LEFT, padx=8)
-        Button(action, text="开始生成邮件", command=self.start_sending).pack(side=LEFT)
-        Button(action, text="停止", command=self.stop_sending).pack(side=LEFT, padx=8)
+        action = ttk.Frame(shell)
+        action.pack(fill=X, pady=10)
+        ttk.Button(action, text="重新读取", command=self.load_file).pack(side=LEFT)
+        ttk.Button(action, text="预览第一封已选邮件", command=self.preview_first).pack(side=LEFT, padx=8)
+        ttk.Button(action, text="开始生成已选邮件", command=self.start_sending, style="Accent.TButton").pack(side=LEFT)
+        ttk.Button(action, text="停止", command=self.stop_sending).pack(side=LEFT, padx=8)
 
-        log_frame = Frame(self.root, padx=12, pady=8)
+        log_frame = ttk.LabelFrame(shell, text="运行记录", padding=10)
         log_frame.pack(fill=BOTH)
-        Label(log_frame, text="运行记录").pack(anchor="w")
-        self.log_box = Listbox(log_frame, height=6)
+        self.log_box = Listbox(log_frame, height=5, relief="solid", borderwidth=1)
         self.log_box.pack(fill=BOTH, expand=True, pady=4)
+        footer = ttk.Frame(shell)
+        footer.pack(fill=X)
+        ttk.Label(footer, text=f"GitHub: {GITHUB_REPO_URL}", style="Link.TLabel").pack(side=LEFT)
+        ttk.Label(footer, text=f"Powered by {AUTHOR_NAME}", style="Muted.TLabel").pack(side=RIGHT)
+
+    def configure_style(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        self.root.configure(bg="#f4f6f8")
+        style.configure(".", font=("Microsoft YaHei UI", 9))
+        style.configure("TFrame", background="#f4f6f8")
+        style.configure("TLabelframe", background="#f4f6f8", bordercolor="#d9e1ea")
+        style.configure("TLabelframe.Label", background="#f4f6f8", foreground="#1f2937", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("TLabel", background="#f4f6f8", foreground="#1f2937")
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 18, "bold"), foreground="#0f172a")
+        style.configure("Muted.TLabel", foreground="#64748b")
+        style.configure("Count.TLabel", foreground="#0f766e", font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Link.TLabel", foreground="#2563eb")
+        style.configure("TButton", padding=(10, 6))
+        style.configure("Accent.TButton", foreground="#ffffff", background="#2563eb")
+        style.map("Accent.TButton", background=[("active", "#1d4ed8"), ("pressed", "#1e40af")])
+        style.configure("Treeview", rowheight=28, fieldbackground="#ffffff", background="#ffffff")
+        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
 
     def log(self, text):
         self.log_box.insert(END, time.strftime("%H:%M:%S ") + text)
@@ -411,22 +481,101 @@ class BulkMailerApp:
         self.name_combo["values"] = headers
         self.email_column.set(detect_email_column(headers, rows))
         self.name_column.set(detect_name_column(headers))
+        self.selected_indices = {index for index, row in enumerate(rows) if self.row_is_valid(row)}
+        self.last_clicked_index = None
         self.refresh_preview()
-        self.log(f"已读取 {len(rows)} 条客户记录。")
+        self.log(f"已读取 {len(rows)} 条客户记录，默认选中 {len(self.selected_indices)} 个有效邮箱。")
 
     def refresh_preview(self):
         for item in self.preview.get_children():
             self.preview.delete(item)
         email_col = self.email_column.get()
         name_col = self.name_column.get()
-        for row in self.rows[:100]:
-            self.preview.insert("", END, values=(row.get(name_col, ""), row.get(email_col, "")))
+        for index, row in enumerate(self.rows):
+            email = row.get(email_col, "").strip()
+            is_valid = bool(EMAIL_RE.match(email))
+            name = row.get(name_col, "").strip() or (infer_name_from_email(email) if is_valid else "")
+            selected = "✓" if index in self.selected_indices and is_valid else ""
+            status = "有效" if is_valid else "无效邮箱"
+            self.preview.insert("", END, iid=str(index), values=(selected, index + 2, name, email, status))
+        self.update_selected_count()
+
+    def row_is_valid(self, row):
+        email = row.get(self.email_column.get(), "").strip()
+        return bool(EMAIL_RE.match(email))
+
+    def update_selected_count(self):
+        valid_count = sum(1 for row in self.rows if self.row_is_valid(row))
+        selected_valid = sum(1 for index in self.selected_indices if 0 <= index < len(self.rows) and self.row_is_valid(self.rows[index]))
+        self.selected_count_text.set(f"已选择 {selected_valid} / {valid_count}")
+
+    def set_row_selected(self, index, selected):
+        if not (0 <= index < len(self.rows)):
+            return
+        if not self.row_is_valid(self.rows[index]):
+            return
+        if selected:
+            self.selected_indices.add(index)
+        else:
+            self.selected_indices.discard(index)
+        if self.preview.exists(str(index)):
+            values = list(self.preview.item(str(index), "values"))
+            values[0] = "✓" if index in self.selected_indices else ""
+            self.preview.item(str(index), values=values)
+        self.update_selected_count()
+
+    def on_preview_click(self, event):
+        row_id = self.preview.identify_row(event.y)
+        if not row_id:
+            return "break"
+        index = int(row_id)
+        shift_pressed = bool(event.state & 0x0001)
+        if shift_pressed and self.last_clicked_index is not None:
+            start = min(self.last_clicked_index, index)
+            end = max(self.last_clicked_index, index)
+            for row_index in range(start, end + 1):
+                self.set_row_selected(row_index, True)
+        else:
+            self.set_row_selected(index, index not in self.selected_indices)
+        self.last_clicked_index = index
+        return "break"
+
+    def select_all(self):
+        self.selected_indices = {index for index, row in enumerate(self.rows) if self.row_is_valid(row)}
+        self.refresh_preview()
+        self.log(f"已全选 {len(self.selected_indices)} 个有效邮箱。")
+
+    def select_none(self):
+        self.selected_indices.clear()
+        self.refresh_preview()
+        self.log("已取消全部选择。")
+
+    def select_range(self):
+        try:
+            start_row = int(self.range_start.get())
+            end_row = int(self.range_end.get())
+        except ValueError:
+            messagebox.showwarning("行号无效", "请输入数字行号，例如 2 到 50。")
+            return
+        if start_row > end_row:
+            start_row, end_row = end_row, start_row
+        self.selected_indices.clear()
+        changed = 0
+        for index, row in enumerate(self.rows):
+            excel_row = index + 2
+            if start_row <= excel_row <= end_row and self.row_is_valid(row):
+                self.selected_indices.add(index)
+                changed += 1
+        self.refresh_preview()
+        self.log(f"已按 Excel 行号 {start_row}-{end_row} 选择 {changed} 个有效邮箱。")
 
     def valid_contacts(self):
         email_col = self.email_column.get()
         name_col = self.name_column.get()
         contacts = []
-        for row in self.rows:
+        for index, row in enumerate(self.rows):
+            if index not in self.selected_indices:
+                continue
             email = row.get(email_col, "").strip()
             if not EMAIL_RE.match(email):
                 continue
@@ -437,7 +586,7 @@ class BulkMailerApp:
     def preview_first(self):
         contacts = self.valid_contacts()
         if not contacts:
-            messagebox.showwarning("没有有效邮箱", "没有找到有效的邮箱地址。请检查邮箱列。")
+            messagebox.showwarning("没有已选邮箱", "请先在客户列表中选择要发送的有效邮箱。")
             return
         row, email, name = contacts[0]
         subject = render_template(self.subject.get(), row, email, name)
@@ -452,7 +601,7 @@ class BulkMailerApp:
             self.load_file()
         contacts = self.valid_contacts()
         if not contacts:
-            messagebox.showwarning("没有有效邮箱", "没有找到有效的邮箱地址。请检查邮箱列。")
+            messagebox.showwarning("没有已选邮箱", "请先在客户列表中选择要发送的有效邮箱。")
             return
         if not messagebox.askyesno(
             "确认生成邮件",
