@@ -1,4 +1,6 @@
 import csv
+import ctypes
+import html
 import os
 import re
 import sys
@@ -8,7 +10,7 @@ import urllib.parse
 import webbrowser
 import zipfile
 from string import Formatter
-from tkinter import BOTH, END, LEFT, RIGHT, X, Button, Entry, Frame, Label, Listbox, StringVar, Text, Tk, filedialog, messagebox, ttk
+from tkinter import BOTH, END, LEFT, RIGHT, X, Button, Entry, Frame, Label, Listbox, StringVar, Text, Tk, colorchooser, filedialog, font, messagebox, ttk
 from xml.etree import ElementTree as ET
 
 
@@ -63,6 +65,8 @@ FREE_MAIL_DOMAINS = {
 SECOND_LEVEL_SUFFIXES = {"co", "com", "net", "org", "gov", "edu", "ac"}
 GITHUB_REPO_URL = "https://github.com/Spyro043/FOXMAIL-Automatically-send-emails-in-batches"
 AUTHOR_NAME = "Spyro043"
+DEFAULT_BODY_FONT = "Arial"
+DEFAULT_BODY_SIZE = "11"
 COMPANY_NAME_HINTS = {
     "ag",
     "as",
@@ -351,9 +355,99 @@ def render_template(template, row, email, name):
         return template
 
 
-def build_mailto(email, subject, body):
-    query = urllib.parse.urlencode({"subject": subject, "body": body}, quote_via=urllib.parse.quote)
+def normalize_email_body(body):
+    return "\r\n".join(str(body or "").replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+
+
+def build_mailto(email, subject, body=None):
+    params = {"subject": subject}
+    if body is not None:
+        params["body"] = normalize_email_body(body)
+    query = urllib.parse.urlencode(params, quote_via=urllib.parse.quote)
     return f"mailto:{urllib.parse.quote(email)}?{query}"
+
+
+def set_windows_clipboard(html_body, plain_text):
+    if sys.platform != "win32":
+        return False
+    plain_text = normalize_email_body(plain_text)
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.EmptyClipboard.restype = ctypes.c_bool
+    user32.CloseClipboard.restype = ctypes.c_bool
+    user32.SetClipboardData.argtypes = [ctypes.c_uint, ctypes.c_void_p]
+    user32.SetClipboardData.restype = ctypes.c_void_p
+    user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+    kernel32.GlobalAlloc.argtypes = [ctypes.c_uint, ctypes.c_size_t]
+    kernel32.GlobalAlloc.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+    cf_html = user32.RegisterClipboardFormatW("HTML Format")
+    cf_unicode = 13
+    gmem_moveable = 0x0002
+
+    html_document = f"<html><body><!--StartFragment-->{html_body}<!--EndFragment--></body></html>"
+    header_template = (
+        "Version:0.9\r\n"
+        "StartHTML:{start_html:010d}\r\n"
+        "EndHTML:{end_html:010d}\r\n"
+        "StartFragment:{start_fragment:010d}\r\n"
+        "EndFragment:{end_fragment:010d}\r\n"
+    )
+    dummy_header = header_template.format(start_html=0, end_html=0, start_fragment=0, end_fragment=0)
+    start_html = len(dummy_header.encode("utf-8"))
+    start_fragment = start_html + html_document.index("<!--StartFragment-->") + len("<!--StartFragment-->")
+    end_fragment = start_html + html_document.index("<!--EndFragment-->")
+    end_html = start_html + len(html_document.encode("utf-8"))
+    clipboard_html = header_template.format(
+        start_html=start_html,
+        end_html=end_html,
+        start_fragment=start_fragment,
+        end_fragment=end_fragment,
+    ) + html_document
+
+    def global_copy(data):
+        handle = kernel32.GlobalAlloc(gmem_moveable, len(data))
+        if not handle:
+            raise OSError("GlobalAlloc failed")
+        locked = kernel32.GlobalLock(handle)
+        if not locked:
+            raise OSError("GlobalLock failed")
+        ctypes.memmove(locked, data, len(data))
+        kernel32.GlobalUnlock(handle)
+        return handle
+
+    if not user32.OpenClipboard(None):
+        return False
+    try:
+        user32.EmptyClipboard()
+        html_handle = global_copy(clipboard_html.encode("utf-8") + b"\0")
+        plain_handle = global_copy(plain_text.encode("utf-16le") + b"\0\0")
+        user32.SetClipboardData(cf_html, html_handle)
+        user32.SetClipboardData(cf_unicode, plain_handle)
+        return True
+    finally:
+        user32.CloseClipboard()
+
+
+def send_ctrl_v():
+    if sys.platform != "win32":
+        return False
+    user32 = ctypes.windll.user32
+    keyeventf_keyup = 0x0002
+    vk_control = 0x11
+    vk_v = 0x56
+    user32.keybd_event(vk_control, 0, 0, 0)
+    user32.keybd_event(vk_v, 0, 0, 0)
+    user32.keybd_event(vk_v, 0, keyeventf_keyup, 0)
+    user32.keybd_event(vk_control, 0, keyeventf_keyup, 0)
+    return True
 
 
 class DefaultDict(dict):
@@ -377,6 +471,8 @@ class BulkMailerApp:
         self.range_start = StringVar()
         self.range_end = StringVar()
         self.selected_count_text = StringVar(value="已选择 0 / 0")
+        self.editor_font = StringVar(value=DEFAULT_BODY_FONT)
+        self.editor_size = StringVar(value=DEFAULT_BODY_SIZE)
         self.headers = []
         self.rows = []
         self.selected_indices = set()
@@ -426,8 +522,26 @@ class BulkMailerApp:
         ttk.Label(left, text="自动添加的开头称呼").pack(anchor="w")
         ttk.Entry(left, textvariable=self.salutation).pack(fill=X, pady=(4, 10))
         ttk.Label(left, text="正文内容").pack(anchor="w")
+        toolbar = ttk.Frame(left)
+        toolbar.pack(fill=X, pady=(4, 6))
+        font_names = sorted({name for name in font.families() if not name.startswith("@")})
+        common_fonts = [name for name in ("Arial", "Calibri", "Times New Roman", "Microsoft YaHei UI", "Microsoft YaHei") if name in font_names]
+        self.font_combo = ttk.Combobox(toolbar, textvariable=self.editor_font, values=common_fonts + font_names, width=20)
+        self.font_combo.pack(side=LEFT)
+        self.font_combo.bind("<<ComboboxSelected>>", lambda _event: self.apply_font())
+        self.size_combo = ttk.Combobox(toolbar, textvariable=self.editor_size, values=("9", "10", "10.5", "11", "12", "14", "16", "18", "20", "24"), width=6)
+        self.size_combo.pack(side=LEFT, padx=6)
+        self.size_combo.bind("<<ComboboxSelected>>", lambda _event: self.apply_size())
+        ttk.Button(toolbar, text="B", command=self.apply_bold).pack(side=LEFT)
+        ttk.Button(toolbar, text="I", command=self.apply_italic).pack(side=LEFT, padx=(6, 0))
+        ttk.Button(toolbar, text="U", command=self.apply_underline).pack(side=LEFT, padx=(6, 0))
+        ttk.Button(toolbar, text="颜色", command=self.apply_color).pack(side=LEFT, padx=6)
         self.body = Text(left, height=12, wrap="word", relief="solid", borderwidth=1, padx=8, pady=8)
         self.body.pack(fill=BOTH, expand=True, pady=6)
+        self.body.configure(font=(DEFAULT_BODY_FONT, 11))
+        self.body.tag_configure("bold", font=(DEFAULT_BODY_FONT, 11, "bold"))
+        self.body.tag_configure("italic", font=(DEFAULT_BODY_FONT, 11, "italic"))
+        self.body.tag_configure("underline", underline=True)
         self.body.insert(
             "1.0",
             "这里填写您想发送给客户的邮件内容。\n\n祝好！",
@@ -508,6 +622,127 @@ class BulkMailerApp:
         style.map("Accent.TButton", background=[("active", "#1d4ed8"), ("pressed", "#1e40af")])
         style.configure("Treeview", rowheight=28, fieldbackground="#ffffff", background="#ffffff")
         style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
+
+    def selected_text_range(self):
+        try:
+            return self.body.index("sel.first"), self.body.index("sel.last")
+        except Exception:
+            messagebox.showinfo("请选择文本", "请先选中正文中的文字，再点击格式按钮。")
+            return None, None
+
+    def safe_tag_part(self, value):
+        return re.sub(r"[^a-zA-Z0-9]+", "_", str(value)).strip("_")
+
+    def apply_font(self):
+        start, end = self.selected_text_range()
+        if not start:
+            return
+        font_name = self.editor_font.get().strip() or DEFAULT_BODY_FONT
+        tag = "font_" + self.safe_tag_part(font_name)
+        self.body.tag_configure(tag, font=(font_name, int(float(self.editor_size.get() or DEFAULT_BODY_SIZE))))
+        self.body.tag_add(tag, start, end)
+
+    def apply_size(self):
+        start, end = self.selected_text_range()
+        if not start:
+            return
+        try:
+            size = int(float(self.editor_size.get()))
+        except ValueError:
+            size = int(float(DEFAULT_BODY_SIZE))
+            self.editor_size.set(DEFAULT_BODY_SIZE)
+        tag = f"size_{size}"
+        self.body.tag_configure(tag, font=(self.editor_font.get() or DEFAULT_BODY_FONT, size))
+        self.body.tag_add(tag, start, end)
+
+    def apply_bold(self):
+        start, end = self.selected_text_range()
+        if not start:
+            return
+        self.body.tag_add("bold", start, end)
+
+    def apply_italic(self):
+        start, end = self.selected_text_range()
+        if not start:
+            return
+        self.body.tag_add("italic", start, end)
+
+    def apply_underline(self):
+        start, end = self.selected_text_range()
+        if not start:
+            return
+        self.body.tag_add("underline", start, end)
+
+    def apply_color(self):
+        start, end = self.selected_text_range()
+        if not start:
+            return
+        color = colorchooser.askcolor(title="选择文字颜色")
+        if not color or not color[1]:
+            return
+        tag = "color_" + color[1].lstrip("#")
+        self.body.tag_configure(tag, foreground=color[1])
+        self.body.tag_add(tag, start, end)
+
+    def style_from_tags(self, tags):
+        styles = {
+            "font-family": DEFAULT_BODY_FONT,
+            "font-size": f"{DEFAULT_BODY_SIZE}pt",
+            "color": "#000000",
+        }
+        font_tag = next((tag for tag in tags if tag.startswith("font_")), "")
+        size_tag = next((tag for tag in tags if tag.startswith("size_")), "")
+        color_tag = next((tag for tag in tags if tag.startswith("color_")), "")
+        if font_tag:
+            styles["font-family"] = font_tag[5:].replace("_", " ")
+        if size_tag:
+            styles["font-size"] = size_tag[5:] + "pt"
+        if color_tag:
+            styles["color"] = "#" + color_tag[6:]
+        if "bold" in tags:
+            styles["font-weight"] = "bold"
+        if "italic" in tags:
+            styles["font-style"] = "italic"
+        if "underline" in tags:
+            styles["text-decoration"] = "underline"
+        return "; ".join(f"{key}: {value}" for key, value in styles.items())
+
+    def line_to_html(self, line_number, line_text):
+        if line_text == "":
+            return "<p style=\"margin:0 0 14px 0;\"><br></p>"
+        pieces = []
+        current_style = None
+        current_text = []
+        for offset, char in enumerate(line_text):
+            index = f"{line_number}.{offset}"
+            style = self.style_from_tags(self.body.tag_names(index))
+            if current_style is None:
+                current_style = style
+            if style != current_style:
+                pieces.append(f"<span style=\"{current_style}\">{html.escape(''.join(current_text))}</span>")
+                current_text = []
+                current_style = style
+            current_text.append(char)
+        if current_text:
+            pieces.append(f"<span style=\"{current_style}\">{html.escape(''.join(current_text))}</span>")
+        return f"<p style=\"margin:0 0 14px 0; line-height:1.45;\">{''.join(pieces)}</p>"
+
+    def body_text_to_html(self):
+        text = self.body.get("1.0", "end-1c")
+        lines = text.split("\n")
+        return "\n".join(self.line_to_html(i + 1, line) for i, line in enumerate(lines))
+
+    def build_html_body(self, row, email, name, salutation_template=None, body_html_content=None):
+        if salutation_template is None:
+            salutation_template = self.salutation.get().strip()
+        if body_html_content is None:
+            body_html_content = self.body_text_to_html()
+        salutation = html.escape(render_template(salutation_template, row, email, name))
+        salutation_html = (
+            f"<p style=\"margin:0 0 14px 0; line-height:1.45; "
+            f"font-family:{DEFAULT_BODY_FONT}; font-size:{DEFAULT_BODY_SIZE}pt; color:#000000;\">{salutation}</p>"
+        )
+        return salutation_html + body_html_content
 
     def log(self, text):
         self.log_box.insert(END, time.strftime("%H:%M:%S ") + text)
@@ -663,7 +898,8 @@ class BulkMailerApp:
             return
         if not messagebox.askyesno(
             "确认生成邮件",
-            f"将为 {len(contacts)} 个有效邮箱逐封打开邮件编辑窗口。\n\n请确认 Foxmail 已设为 Windows 默认邮件客户端。",
+            f"将为 {len(contacts)} 个有效邮箱逐封打开邮件编辑窗口，并自动粘贴带格式正文。\n\n"
+            "请确认 Foxmail 已设为 Windows 默认邮件客户端。生成过程中不要切换窗口，以免粘贴到其他地方。",
         ):
             return
         try:
@@ -674,28 +910,36 @@ class BulkMailerApp:
         subject_template = self.subject.get()
         salutation_template = self.salutation.get().strip()
         body_content = self.body.get("1.0", END).strip()
+        body_html_content = self.body_text_to_html()
         self.stop_requested = False
         self.worker = threading.Thread(
             target=self.send_worker,
-            args=(contacts, delay, subject_template, salutation_template, body_content),
+            args=(contacts, delay, subject_template, salutation_template, body_content, body_html_content),
             daemon=True,
         )
         self.worker.start()
 
-    def send_worker(self, contacts, delay, subject_template, salutation_template, body_content):
+    def send_worker(self, contacts, delay, subject_template, salutation_template, body_content, body_html_content):
         total = len(contacts)
         for index, (row, email, name) in enumerate(contacts, start=1):
             if self.stop_requested:
                 self.log("已停止。")
                 return
             subject = render_template(subject_template, row, email, name)
-            body = self.build_body(row, email, name, salutation_template, body_content)
-            url = build_mailto(email, subject, body)
+            plain_body = self.build_body(row, email, name, salutation_template, body_content)
+            html_body = self.build_html_body(row, email, name, salutation_template, body_html_content)
+            copied = set_windows_clipboard(html_body, plain_body)
+            url = build_mailto(email, subject)
             try:
                 os.startfile(url)
             except Exception:
                 webbrowser.open(url)
-            self.log(f"已生成 {index}/{total}：{email}")
+            if copied:
+                time.sleep(1.2)
+                send_ctrl_v()
+                self.log(f"已生成并粘贴 {index}/{total}：{email}")
+            else:
+                self.log(f"已生成 {index}/{total}：{email}；请手动粘贴正文")
             time.sleep(delay)
         self.log("全部邮件窗口已生成。请在 Foxmail 中检查并发送。")
 
