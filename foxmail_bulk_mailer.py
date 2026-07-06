@@ -1,0 +1,515 @@
+import csv
+import os
+import re
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+import zipfile
+from string import Formatter
+from tkinter import BOTH, END, LEFT, RIGHT, X, Button, Entry, Frame, Label, Listbox, StringVar, Text, Tk, filedialog, messagebox, ttk
+from xml.etree import ElementTree as ET
+
+
+EMAIL_RE = re.compile(r"^[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}$", re.I)
+HEADER_NAME_HINTS = ("姓名", "名字", "客户", "联系人", "称呼", "name", "customer", "client", "contact")
+HEADER_EMAIL_HINTS = ("邮箱", "邮件", "email", "e-mail", "mail")
+GENERIC_MAILBOX_NAMES = {
+    "admin",
+    "business",
+    "contact",
+    "cs",
+    "customer",
+    "enquiry",
+    "enquiries",
+    "hello",
+    "help",
+    "hr",
+    "info",
+    "inquiry",
+    "mail",
+    "marketing",
+    "office",
+    "order",
+    "orders",
+    "postmaster",
+    "sales",
+    "service",
+    "support",
+    "team",
+}
+FREE_MAIL_DOMAINS = {
+    "126",
+    "163",
+    "aol",
+    "foxmail",
+    "gmail",
+    "hotmail",
+    "icloud",
+    "live",
+    "msn",
+    "outlook",
+    "protonmail",
+    "qq",
+    "sina",
+    "sohu",
+    "yahoo",
+}
+SECOND_LEVEL_SUFFIXES = {"co", "com", "net", "org", "gov", "edu", "ac"}
+
+
+def resource_path(relative_path):
+    base_path = getattr(sys, "_MEIPASS", os.path.abspath("."))
+    return os.path.join(base_path, relative_path)
+
+
+def normalize_header(value):
+    value = str(value or "").strip()
+    return value if value else "未命名列"
+
+
+def unique_headers(headers):
+    seen = {}
+    result = []
+    for header in headers:
+        base = normalize_header(header)
+        count = seen.get(base, 0)
+        seen[base] = count + 1
+        result.append(base if count == 0 else f"{base}_{count + 1}")
+    return result
+
+
+def column_letters_to_index(ref):
+    letters = "".join(ch for ch in ref if ch.isalpha())
+    index = 0
+    for ch in letters:
+        index = index * 26 + (ord(ch.upper()) - 64)
+    return index - 1
+
+
+def read_shared_strings(zf):
+    try:
+        xml = zf.read("xl/sharedStrings.xml")
+    except KeyError:
+        return []
+    root = ET.fromstring(xml)
+    ns = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    values = []
+    for si in root.findall("a:si", ns):
+        pieces = []
+        for text in si.findall(".//a:t", ns):
+            pieces.append(text.text or "")
+        values.append("".join(pieces))
+    return values
+
+
+def first_sheet_path(zf):
+    workbook = ET.fromstring(zf.read("xl/workbook.xml"))
+    rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+    ns = {
+        "a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
+    }
+    sheet = workbook.find("a:sheets/a:sheet", ns)
+    if sheet is None:
+        raise ValueError("Excel 文件中没有可读取的工作表。")
+    rel_id = sheet.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+    for rel in rels.findall("rel:Relationship", ns):
+        if rel.attrib.get("Id") == rel_id:
+            target = rel.attrib["Target"].lstrip("/")
+            if not target.startswith("xl/"):
+                target = "xl/" + target
+            return target.replace("\\", "/")
+    raise ValueError("无法定位 Excel 的第一个工作表。")
+
+
+def cell_value(cell, shared_strings):
+    cell_type = cell.attrib.get("t")
+    if cell_type == "inlineStr":
+        texts = [node.text or "" for node in cell.findall(".//{http://schemas.openxmlformats.org/spreadsheetml/2006/main}t")]
+        return "".join(texts).strip()
+    value_node = cell.find("{http://schemas.openxmlformats.org/spreadsheetml/2006/main}v")
+    if value_node is None:
+        return ""
+    raw = value_node.text or ""
+    if cell_type == "s":
+        try:
+            return shared_strings[int(raw)].strip()
+        except (ValueError, IndexError):
+            return ""
+    return raw.strip()
+
+
+def read_xlsx(path):
+    with zipfile.ZipFile(path) as zf:
+        shared_strings = read_shared_strings(zf)
+        sheet_xml = zf.read(first_sheet_path(zf))
+    root = ET.fromstring(sheet_xml)
+    ns = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    table = []
+    for row in root.findall(".//a:sheetData/a:row", ns):
+        values_by_index = {}
+        max_index = -1
+        for cell in row.findall("a:c", ns):
+            index = column_letters_to_index(cell.attrib.get("r", "A1"))
+            values_by_index[index] = cell_value(cell, shared_strings)
+            max_index = max(max_index, index)
+        if max_index >= 0:
+            values = [values_by_index.get(i, "") for i in range(max_index + 1)]
+            if any(str(value).strip() for value in values):
+                table.append(values)
+    return rows_from_table(table)
+
+
+def read_csv_file(path):
+    for encoding in ("utf-8-sig", "gbk", "utf-8"):
+        try:
+            with open(path, newline="", encoding=encoding) as handle:
+                return rows_from_table(list(csv.reader(handle)))
+        except UnicodeDecodeError:
+            continue
+    raise ValueError("无法识别 CSV 文件编码，请另存为 UTF-8 或 Excel xlsx 后重试。")
+
+
+def rows_from_table(table):
+    if not table:
+        return [], []
+    header_index = 0
+    for i, row in enumerate(table[:20]):
+        if sum(1 for value in row if str(value).strip()) >= 2:
+            header_index = i
+            break
+    width = max(len(row) for row in table[header_index:])
+    headers = unique_headers((table[header_index] + [""] * width)[:width])
+    rows = []
+    for raw_row in table[header_index + 1 :]:
+        padded = (raw_row + [""] * width)[:width]
+        row = {headers[i]: str(padded[i]).strip() for i in range(width)}
+        if any(row.values()):
+            rows.append(row)
+    return headers, rows
+
+
+def read_contacts(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".xlsx":
+        return read_xlsx(path)
+    if ext == ".csv":
+        return read_csv_file(path)
+    raise ValueError("目前支持 .xlsx 和 .csv 文件。请把 Excel 保存为 xlsx 格式。")
+
+
+def detect_email_column(headers, rows):
+    for header in headers:
+        if any(hint in header.lower() for hint in HEADER_EMAIL_HINTS):
+            return header
+    scores = []
+    for header in headers:
+        score = sum(1 for row in rows[:50] if EMAIL_RE.match(row.get(header, "")))
+        scores.append((score, header))
+    scores.sort(reverse=True)
+    return scores[0][1] if scores and scores[0][0] else (headers[0] if headers else "")
+
+
+def detect_name_column(headers):
+    for header in headers:
+        lowered = header.lower()
+        if any(hint in lowered for hint in HEADER_NAME_HINTS):
+            return header
+    return headers[0] if headers else ""
+
+
+def split_email(email):
+    local, _, domain = email.strip().lower().partition("@")
+    labels = [label for label in domain.split(".") if label]
+    return local, labels
+
+
+def significant_domain_label(labels):
+    if not labels:
+        return ""
+    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in SECOND_LEVEL_SUFFIXES:
+        return labels[-3]
+    if len(labels) >= 2:
+        return labels[-2]
+    return labels[0]
+
+
+def humanize_identifier(value):
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", " ", value or "").strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned:
+        return ""
+    words = []
+    for word in cleaned.split(" "):
+        if word.isupper() or (len(word) <= 3 and word.isalpha()):
+            words.append(word.upper())
+        elif word.isdigit():
+            words.append(word)
+        else:
+            words.append(word.capitalize())
+    return " ".join(words)
+
+
+def infer_name_from_email(email):
+    local, labels = split_email(email)
+    domain_name = significant_domain_label(labels)
+    domain_display = humanize_identifier(domain_name)
+    local_root = re.split(r"[+._\-]", local)[0]
+    is_generic_mailbox = local_root in GENERIC_MAILBOX_NAMES or local in GENERIC_MAILBOX_NAMES
+    is_free_domain = domain_name in FREE_MAIL_DOMAINS
+
+    if is_generic_mailbox and domain_display and not is_free_domain:
+        return f"{domain_display} company"
+
+    local_display = humanize_identifier(local)
+    if local_display and not is_generic_mailbox:
+        return local_display
+
+    if domain_display and not is_free_domain:
+        return f"{domain_display} company"
+
+    return local_display or email.split("@")[0]
+
+
+def template_fields(template):
+    return {field for _, field, _, _ in Formatter().parse(template) if field}
+
+
+def render_template(template, row, email, name):
+    values = dict(row)
+    values.update({key.lower(): value for key, value in row.items()})
+    values["email"] = email
+    values["邮箱"] = email
+    values["name"] = name
+    values["姓名"] = name
+    try:
+        return template.format_map(DefaultDict(values))
+    except Exception:
+        return template
+
+
+def build_mailto(email, subject, body):
+    query = urllib.parse.urlencode({"subject": subject, "body": body}, quote_via=urllib.parse.quote)
+    return f"mailto:{urllib.parse.quote(email)}?{query}"
+
+
+class DefaultDict(dict):
+    def __missing__(self, key):
+        return "{" + key + "}"
+
+
+class BulkMailerApp:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("Foxmail 批量邮件助手")
+        self.root.geometry("920x680")
+        self.root.minsize(820, 620)
+
+        self.file_path = StringVar()
+        self.email_column = StringVar()
+        self.name_column = StringVar()
+        self.delay_seconds = StringVar(value="2")
+        self.subject = StringVar(value="您好")
+        self.salutation = StringVar(value="Dear {姓名},")
+        self.headers = []
+        self.rows = []
+        self.worker = None
+        self.stop_requested = False
+
+        self.build_ui()
+
+    def build_ui(self):
+        top = Frame(self.root, padx=12, pady=10)
+        top.pack(fill=X)
+        Entry(top, textvariable=self.file_path).pack(side=LEFT, fill=X, expand=True)
+        Button(top, text="选择 Excel/CSV", command=self.choose_file).pack(side=RIGHT, padx=8)
+
+        options = Frame(self.root, padx=12)
+        options.pack(fill=X)
+        Label(options, text="邮箱列").pack(side=LEFT)
+        self.email_combo = ttk.Combobox(options, textvariable=self.email_column, state="readonly", width=18)
+        self.email_combo.pack(side=LEFT, padx=8)
+        Label(options, text="姓名列").pack(side=LEFT)
+        self.name_combo = ttk.Combobox(options, textvariable=self.name_column, state="readonly", width=18)
+        self.name_combo.pack(side=LEFT, padx=8)
+        Label(options, text="每封间隔秒").pack(side=LEFT)
+        Entry(options, textvariable=self.delay_seconds, width=6).pack(side=LEFT, padx=6)
+
+        subject_frame = Frame(self.root, padx=12, pady=10)
+        subject_frame.pack(fill=X)
+        Label(subject_frame, text="邮件主题").pack(anchor="w")
+        Entry(subject_frame, textvariable=self.subject).pack(fill=X, pady=4)
+
+        salutation_frame = Frame(self.root, padx=12)
+        salutation_frame.pack(fill=X)
+        Label(salutation_frame, text="自动添加的开头称呼").pack(anchor="w")
+        Entry(salutation_frame, textvariable=self.salutation).pack(fill=X, pady=6)
+
+        body_frame = Frame(self.root, padx=12)
+        body_frame.pack(fill=BOTH, expand=True)
+        Label(body_frame, text="邮件正文内容（程序会自动在最前面加上 Dear 客户名；姓名为空时会从邮箱识别）").pack(anchor="w")
+        self.body = Text(body_frame, height=10, wrap="word")
+        self.body.pack(fill=BOTH, expand=True, pady=6)
+        self.body.insert(
+            "1.0",
+            "这里填写您想发送给客户的邮件内容。\n\n祝好！",
+        )
+
+        preview_frame = Frame(self.root, padx=12)
+        preview_frame.pack(fill=BOTH, expand=True)
+        Label(preview_frame, text="读取结果预览（姓名为空时显示自动识别后的称呼）").pack(anchor="w")
+        self.preview = ttk.Treeview(preview_frame, columns=("name", "email"), show="headings", height=7)
+        self.preview.heading("name", text="姓名")
+        self.preview.heading("email", text="邮箱")
+        self.preview.column("name", width=160)
+        self.preview.column("email", width=260)
+        self.preview.pack(fill=BOTH, expand=True, pady=6)
+
+        action = Frame(self.root, padx=12, pady=4)
+        action.pack(fill=X)
+        Button(action, text="重新读取", command=self.load_file).pack(side=LEFT)
+        Button(action, text="预览第一封", command=self.preview_first).pack(side=LEFT, padx=8)
+        Button(action, text="开始生成邮件", command=self.start_sending).pack(side=LEFT)
+        Button(action, text="停止", command=self.stop_sending).pack(side=LEFT, padx=8)
+
+        log_frame = Frame(self.root, padx=12, pady=8)
+        log_frame.pack(fill=BOTH)
+        Label(log_frame, text="运行记录").pack(anchor="w")
+        self.log_box = Listbox(log_frame, height=6)
+        self.log_box.pack(fill=BOTH, expand=True, pady=4)
+
+    def log(self, text):
+        self.log_box.insert(END, time.strftime("%H:%M:%S ") + text)
+        self.log_box.see(END)
+        self.root.update_idletasks()
+
+    def choose_file(self):
+        path = filedialog.askopenfilename(
+            title="选择客户邮箱 Excel",
+            filetypes=[("Excel/CSV", "*.xlsx *.csv"), ("Excel", "*.xlsx"), ("CSV", "*.csv"), ("All files", "*.*")],
+        )
+        if path:
+            self.file_path.set(path)
+            self.load_file()
+
+    def load_file(self):
+        path = self.file_path.get().strip()
+        if not path:
+            messagebox.showwarning("请选择文件", "请先选择 Excel 或 CSV 文件。")
+            return
+        try:
+            headers, rows = read_contacts(path)
+        except Exception as exc:
+            messagebox.showerror("读取失败", str(exc))
+            return
+        self.headers = headers
+        self.rows = rows
+        self.email_combo["values"] = headers
+        self.name_combo["values"] = headers
+        self.email_column.set(detect_email_column(headers, rows))
+        self.name_column.set(detect_name_column(headers))
+        self.refresh_preview()
+        self.log(f"已读取 {len(rows)} 条客户记录。")
+
+    def refresh_preview(self):
+        for item in self.preview.get_children():
+            self.preview.delete(item)
+        email_col = self.email_column.get()
+        name_col = self.name_column.get()
+        for row in self.rows[:100]:
+            self.preview.insert("", END, values=(row.get(name_col, ""), row.get(email_col, "")))
+
+    def valid_contacts(self):
+        email_col = self.email_column.get()
+        name_col = self.name_column.get()
+        contacts = []
+        for row in self.rows:
+            email = row.get(email_col, "").strip()
+            if not EMAIL_RE.match(email):
+                continue
+            name = row.get(name_col, "").strip() or infer_name_from_email(email)
+            contacts.append((row, email, name))
+        return contacts
+
+    def preview_first(self):
+        contacts = self.valid_contacts()
+        if not contacts:
+            messagebox.showwarning("没有有效邮箱", "没有找到有效的邮箱地址。请检查邮箱列。")
+            return
+        row, email, name = contacts[0]
+        subject = render_template(self.subject.get(), row, email, name)
+        body = self.build_body(row, email, name)
+        messagebox.showinfo("第一封邮件预览", f"收件人：{email}\n主题：{subject}\n\n{body}")
+
+    def start_sending(self):
+        if self.worker and self.worker.is_alive():
+            messagebox.showinfo("正在运行", "批量生成任务正在运行。")
+            return
+        if not self.rows:
+            self.load_file()
+        contacts = self.valid_contacts()
+        if not contacts:
+            messagebox.showwarning("没有有效邮箱", "没有找到有效的邮箱地址。请检查邮箱列。")
+            return
+        if not messagebox.askyesno(
+            "确认生成邮件",
+            f"将为 {len(contacts)} 个有效邮箱逐封打开邮件编辑窗口。\n\n请确认 Foxmail 已设为 Windows 默认邮件客户端。",
+        ):
+            return
+        try:
+            delay = max(0.5, float(self.delay_seconds.get()))
+        except ValueError:
+            delay = 2.0
+            self.delay_seconds.set("2")
+        subject_template = self.subject.get()
+        salutation_template = self.salutation.get().strip()
+        body_content = self.body.get("1.0", END).strip()
+        self.stop_requested = False
+        self.worker = threading.Thread(
+            target=self.send_worker,
+            args=(contacts, delay, subject_template, salutation_template, body_content),
+            daemon=True,
+        )
+        self.worker.start()
+
+    def send_worker(self, contacts, delay, subject_template, salutation_template, body_content):
+        total = len(contacts)
+        for index, (row, email, name) in enumerate(contacts, start=1):
+            if self.stop_requested:
+                self.log("已停止。")
+                return
+            subject = render_template(subject_template, row, email, name)
+            body = self.build_body(row, email, name, salutation_template, body_content)
+            url = build_mailto(email, subject, body)
+            try:
+                os.startfile(url)
+            except Exception:
+                webbrowser.open(url)
+            self.log(f"已生成 {index}/{total}：{email}")
+            time.sleep(delay)
+        self.log("全部邮件窗口已生成。请在 Foxmail 中检查并发送。")
+
+    def stop_sending(self):
+        self.stop_requested = True
+
+    def build_body(self, row, email, name, salutation_template=None, body_content=None):
+        if salutation_template is None:
+            salutation_template = self.salutation.get().strip()
+        if body_content is None:
+            body_content = self.body.get("1.0", END).strip()
+        salutation = render_template(salutation_template, row, email, name)
+        content = body_content.strip()
+        return f"{salutation}\n\n{content}" if content else salutation
+
+
+def main():
+    root = Tk()
+    app = BulkMailerApp(root)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

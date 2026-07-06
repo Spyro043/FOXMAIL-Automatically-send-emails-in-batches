@@ -1,0 +1,47 @@
+# Foxmail 批量邮件助手
+
+这是一个 Windows 小程序，用来读取客户邮箱 Excel/CSV，并按客户姓名生成对应邮件。
+
+## Excel 格式
+
+支持 `.xlsx` 和 `.csv`。第一行建议写表头，例如：
+
+| 姓名 | 邮箱 | 公司 |
+| --- | --- | --- |
+| 张三 | zhangsan@example.com | 示例公司 |
+
+程序会自动识别“邮箱”列和“姓名/客户/联系人/name”等列，也可以在界面中手动选择。
+
+## 使用方法
+
+1. 先在 Windows 中把 Foxmail 设置为默认邮件应用。
+2. 打开 `Foxmail批量邮件助手.exe`。
+3. 选择 Excel/CSV 文件。
+4. 填写邮件主题、开头称呼格式和邮件正文。
+5. 点击“预览第一封”确认内容。
+6. 点击“开始生成邮件”，程序会逐封打开 Foxmail 邮件编辑窗口。
+
+默认开头称呼是 `Dear {姓名},`。正文由你直接填写，程序会自动把称呼加在正文最前面。
+
+如果 Excel 里的姓名为空，程序会自动从邮箱识别称呼：
+
+- `sales@sunrise-trade.com` 会识别为 `Sunrise Trade company`
+- `info@abc.com` 会识别为 `ABC company`
+- `john.smith@abc.com` 会识别为 `John Smith`
+
+称呼和主题中可以使用 `{姓名}`、`{邮箱}`，也可以使用 Excel 表头作为占位符，例如 `{公司}`。
+
+## 重要说明
+
+Foxmail 没有稳定公开的自动发送接口，所以本工具通过 Windows `mailto:` 方式调用默认邮件客户端生成邮件窗口。为了避免误发，邮件仍建议在 Foxmail 中检查后发送。
+
+如果需要完全自动发送，可以后续改成 SMTP 授权发送模式。
+
+## 开发打包
+
+```powershell
+python -m pip install pyinstaller
+python -m PyInstaller --noconsole --onefile --name "Foxmail批量邮件助手" foxmail_bulk_mailer.py
+```
+
+生成文件在 `dist/Foxmail批量邮件助手.exe`。
