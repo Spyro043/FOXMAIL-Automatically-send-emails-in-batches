@@ -72,6 +72,60 @@ GITHUB_REPO_URL = "https://github.com/Spyro043/FOXMAIL-Automatically-send-emails
 AUTHOR_NAME = "Spyro043"
 DEFAULT_BODY_FONT = "Arial"
 DEFAULT_BODY_SIZE = "11"
+THEMES = {
+    "石墨蓝": {
+        "bg": "#eef3f8",
+        "surface": "#ffffff",
+        "surface_alt": "#f7f9fc",
+        "border": "#cfd9e6",
+        "text": "#172033",
+        "muted": "#667085",
+        "accent": "#1f5eff",
+        "accent_hover": "#174bd1",
+        "accent_pressed": "#123a9d",
+        "count": "#0f766e",
+        "field": "#ffffff",
+    },
+    "曜石灰": {
+        "bg": "#edf0f2",
+        "surface": "#ffffff",
+        "surface_alt": "#f5f6f7",
+        "border": "#c9ced6",
+        "text": "#18181b",
+        "muted": "#626b76",
+        "accent": "#2f3a4a",
+        "accent_hover": "#1f2937",
+        "accent_pressed": "#111827",
+        "count": "#475569",
+        "field": "#ffffff",
+    },
+    "翡翠绿": {
+        "bg": "#edf7f3",
+        "surface": "#ffffff",
+        "surface_alt": "#f5fbf8",
+        "border": "#c9dfd7",
+        "text": "#10231d",
+        "muted": "#60746d",
+        "accent": "#087f5b",
+        "accent_hover": "#066b4d",
+        "accent_pressed": "#045940",
+        "count": "#087f5b",
+        "field": "#ffffff",
+    },
+    "暖白金": {
+        "bg": "#f5f2ed",
+        "surface": "#fffdf9",
+        "surface_alt": "#faf7f0",
+        "border": "#ded6c8",
+        "text": "#2a241d",
+        "muted": "#776b5f",
+        "accent": "#9a6b24",
+        "accent_hover": "#7f581d",
+        "accent_pressed": "#624314",
+        "count": "#7a5c26",
+        "field": "#fffdf9",
+    },
+}
 COMPANY_NAME_HINTS = {
     "ag",
     "as",
@@ -594,6 +648,7 @@ class BulkMailerApp:
         self.smtp_user = StringVar()
         self.smtp_password = StringVar()
         self.sender_name = StringVar(value=AUTHOR_NAME)
+        self.theme_name = StringVar(value="石墨蓝")
         self.delay_seconds = StringVar(value="2")
         self.paste_wait_seconds = StringVar(value="2.5")
         self.subject = StringVar(value="您好")
@@ -636,6 +691,16 @@ class BulkMailerApp:
         header = ttk.Frame(shell)
         header.pack(fill=X)
         ttk.Label(header, text="Foxmail 批量邮件助手", style="Title.TLabel").pack(side=LEFT)
+        ttk.Label(header, text="主题").pack(side=RIGHT, padx=(10, 4))
+        self.theme_combo = ttk.Combobox(
+            header,
+            textvariable=self.theme_name,
+            state="readonly",
+            values=tuple(THEMES.keys()),
+            width=10,
+        )
+        self.theme_combo.pack(side=RIGHT)
+        self.theme_combo.bind("<<ComboboxSelected>>", lambda _event: self.apply_theme())
         ttk.Label(header, text=f"Author: {AUTHOR_NAME}", style="Muted.TLabel").pack(side=RIGHT)
 
         file_card = ttk.LabelFrame(shell, text="客户文件", padding=10)
@@ -784,6 +849,7 @@ class BulkMailerApp:
         footer.pack(fill=X)
         ttk.Label(footer, text=f"GitHub: {GITHUB_REPO_URL}", style="Link.TLabel").pack(side=LEFT)
         ttk.Label(footer, text=f"Powered by {AUTHOR_NAME}", style="Muted.TLabel").pack(side=RIGHT)
+        self.apply_theme()
 
     def update_page_scrollregion(self, _event=None):
         self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all"))
@@ -800,21 +866,47 @@ class BulkMailerApp:
             style.theme_use("clam")
         except Exception:
             pass
-        self.root.configure(bg="#f4f6f8")
+        palette = THEMES.get(self.theme_name.get(), THEMES["石墨蓝"])
+        self.root.configure(bg=palette["bg"])
         style.configure(".", font=("Microsoft YaHei UI", 9))
-        style.configure("TFrame", background="#f4f6f8")
-        style.configure("TLabelframe", background="#f4f6f8", bordercolor="#d9e1ea")
-        style.configure("TLabelframe.Label", background="#f4f6f8", foreground="#1f2937", font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("TLabel", background="#f4f6f8", foreground="#1f2937")
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 18, "bold"), foreground="#0f172a")
-        style.configure("Muted.TLabel", foreground="#64748b")
-        style.configure("Count.TLabel", foreground="#0f766e", font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("Link.TLabel", foreground="#2563eb")
+        style.configure("TFrame", background=palette["bg"])
+        style.configure("TLabelframe", background=palette["bg"], bordercolor=palette["border"])
+        style.configure("TLabelframe.Label", background=palette["bg"], foreground=palette["text"], font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("TLabel", background=palette["bg"], foreground=palette["text"])
+        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 18, "bold"), foreground=palette["text"])
+        style.configure("Muted.TLabel", foreground=palette["muted"])
+        style.configure("Count.TLabel", foreground=palette["count"], font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Link.TLabel", foreground=palette["accent"])
         style.configure("TButton", padding=(10, 6))
-        style.configure("Accent.TButton", foreground="#ffffff", background="#2563eb")
-        style.map("Accent.TButton", background=[("active", "#1d4ed8"), ("pressed", "#1e40af")])
-        style.configure("Treeview", rowheight=28, fieldbackground="#ffffff", background="#ffffff")
-        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("Accent.TButton", foreground="#ffffff", background=palette["accent"])
+        style.map("Accent.TButton", background=[("active", palette["accent_hover"]), ("pressed", palette["accent_pressed"])])
+        style.configure("Treeview", rowheight=28, fieldbackground=palette["field"], background=palette["field"], foreground=palette["text"])
+        style.configure("Treeview.Heading", font=("Microsoft YaHei UI", 9, "bold"), background=palette["surface_alt"], foreground=palette["text"])
+        style.configure("TEntry", fieldbackground=palette["field"])
+        style.configure("TCombobox", fieldbackground=palette["field"], background=palette["surface_alt"])
+
+    def apply_theme(self):
+        self.configure_style()
+        palette = THEMES.get(self.theme_name.get(), THEMES["石墨蓝"])
+        if hasattr(self, "page_canvas"):
+            self.page_canvas.configure(background=palette["bg"])
+        for widget_name in ("body", "signature"):
+            widget = getattr(self, widget_name, None)
+            if widget:
+                widget.configure(
+                    background=palette["field"],
+                    foreground=palette["text"],
+                    insertbackground=palette["text"],
+                    selectbackground=palette["accent"],
+                    selectforeground="#ffffff",
+                )
+        if hasattr(self, "log_box"):
+            self.log_box.configure(
+                background=palette["field"],
+                foreground=palette["text"],
+                selectbackground=palette["accent"],
+                selectforeground="#ffffff",
+            )
 
     def selected_text_range(self):
         try:
