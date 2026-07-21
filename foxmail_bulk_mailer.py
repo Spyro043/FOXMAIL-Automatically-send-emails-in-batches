@@ -525,6 +525,57 @@ def set_windows_clipboard(html_body, plain_text):
         user32.CloseClipboard()
 
 
+def get_windows_clipboard_html():
+    if sys.platform != "win32":
+        return ""
+
+    user32 = ctypes.windll.user32
+    kernel32 = ctypes.windll.kernel32
+    user32.OpenClipboard.argtypes = [ctypes.c_void_p]
+    user32.OpenClipboard.restype = ctypes.c_bool
+    user32.CloseClipboard.restype = ctypes.c_bool
+    user32.RegisterClipboardFormatW.argtypes = [ctypes.c_wchar_p]
+    user32.RegisterClipboardFormatW.restype = ctypes.c_uint
+    user32.IsClipboardFormatAvailable.argtypes = [ctypes.c_uint]
+    user32.IsClipboardFormatAvailable.restype = ctypes.c_bool
+    user32.GetClipboardData.argtypes = [ctypes.c_uint]
+    user32.GetClipboardData.restype = ctypes.c_void_p
+    kernel32.GlobalLock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalLock.restype = ctypes.c_void_p
+    kernel32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+    kernel32.GlobalUnlock.restype = ctypes.c_bool
+
+    cf_html = user32.RegisterClipboardFormatW("HTML Format")
+    if not user32.IsClipboardFormatAvailable(cf_html):
+        return ""
+    if not user32.OpenClipboard(None):
+        return ""
+    try:
+        handle = user32.GetClipboardData(cf_html)
+        if not handle:
+            return ""
+        locked = kernel32.GlobalLock(handle)
+        if not locked:
+            return ""
+        try:
+            raw = ctypes.string_at(locked)
+        finally:
+            kernel32.GlobalUnlock(handle)
+    finally:
+        user32.CloseClipboard()
+
+    text = raw.decode("utf-8", errors="replace")
+    start_match = re.search(r"StartFragment:(\d+)", text)
+    end_match = re.search(r"EndFragment:(\d+)", text)
+    if start_match and end_match:
+        start = int(start_match.group(1))
+        end = int(end_match.group(1))
+        return raw[start:end].decode("utf-8", errors="replace").strip()
+
+    body_match = re.search(r"<body[^>]*>(.*?)</body>", text, flags=re.I | re.S)
+    return (body_match.group(1) if body_match else text).strip()
+
+
 def send_ctrl_v():
     if sys.platform != "win32":
         return False
@@ -658,6 +709,8 @@ class BulkMailerApp:
         self.selected_count_text = StringVar(value="已选择 0 / 0")
         self.editor_font = StringVar(value=DEFAULT_BODY_FONT)
         self.editor_size = StringVar(value=DEFAULT_BODY_SIZE)
+        self.signature_html_status = StringVar(value="未导入 HTML 签名")
+        self.signature_html = ""
         self.headers = []
         self.rows = []
         self.selected_indices = set()
@@ -787,7 +840,14 @@ class BulkMailerApp:
             "1.0",
             "这里填写您想发送给客户的邮件内容。\n\n祝好！",
         )
-        ttk.Label(left, text="签名模板（SMTP 直接发送时自动追加）").pack(anchor="w", pady=(8, 0))
+        signature_header = ttk.Frame(left)
+        signature_header.pack(fill=X, pady=(8, 0))
+        ttk.Label(signature_header, text="签名模板（SMTP 直接发送时自动追加）").pack(side=LEFT)
+        ttk.Label(signature_header, textvariable=self.signature_html_status, style="Muted.TLabel").pack(side=RIGHT)
+        signature_tools = ttk.Frame(left)
+        signature_tools.pack(fill=X, pady=(4, 0))
+        ttk.Button(signature_tools, text="从剪贴板导入 HTML 签名", command=self.import_html_signature).pack(side=LEFT)
+        ttk.Button(signature_tools, text="清除 HTML 签名", command=self.clear_html_signature).pack(side=LEFT, padx=6)
         self.signature = Text(left, height=5, wrap="word", relief="solid", borderwidth=1, padx=8, pady=8)
         self.signature.pack(fill=X, pady=6)
         self.signature.configure(font=(DEFAULT_BODY_FONT, 10))
@@ -969,6 +1029,42 @@ class BulkMailerApp:
         self.body.tag_configure(tag, foreground=color[1])
         self.body.tag_add(tag, start, end)
 
+    def html_to_plain_text(self, html_text):
+        text = re.sub(r"(?i)<\s*br\s*/?\s*>", "\n", html_text or "")
+        text = re.sub(r"(?i)</\s*(p|div|tr|li|table|h[1-6])\s*>", "\n", text)
+        text = re.sub(r"<[^>]+>", "", text)
+        text = html.unescape(text)
+        lines = [line.strip() for line in text.splitlines()]
+        compact_lines = []
+        previous_blank = False
+        for line in lines:
+            is_blank = not line
+            if is_blank and previous_blank:
+                continue
+            compact_lines.append(line)
+            previous_blank = is_blank
+        return "\n".join(compact_lines).strip()
+
+    def import_html_signature(self):
+        html_signature = get_windows_clipboard_html()
+        if not html_signature:
+            messagebox.showwarning(
+                "没有读取到 HTML 签名",
+                "请先在网页签名生成器或 Foxmail 签名编辑器里选中完整签名并复制，然后再点击导入。",
+            )
+            return
+        self.signature_html = html_signature
+        plain_signature = self.html_to_plain_text(html_signature)
+        self.signature.delete("1.0", END)
+        self.signature.insert("1.0", plain_signature or "已导入 HTML 签名")
+        self.signature_html_status.set("已导入 HTML 签名，发送时优先使用")
+        self.log("已从剪贴板导入 HTML 签名。")
+
+    def clear_html_signature(self):
+        self.signature_html = ""
+        self.signature_html_status.set("未导入 HTML 签名")
+        self.log("已清除 HTML 签名，将使用文本签名模板。")
+
     def style_from_tags(self, tags):
         styles = {
             "font-family": DEFAULT_BODY_FONT,
@@ -1043,13 +1139,22 @@ class BulkMailerApp:
             + "</div>"
         )
 
+    def current_signature_html(self, signature_content=None):
+        if self.signature_html:
+            return (
+                "<div style=\"margin-top:18px; padding-top:10px; border-top:1px solid #d9e1ea;\">"
+                + self.signature_html
+                + "</div>"
+            )
+        return self.signature_text_to_html(signature_content)
+
     def build_html_body(self, row, email, name, salutation_template=None, body_html_content=None, signature_html_content=None):
         if salutation_template is None:
             salutation_template = self.salutation.get().strip()
         if body_html_content is None:
             body_html_content = self.body_text_to_html()
         if signature_html_content is None:
-            signature_html_content = self.signature_text_to_html()
+            signature_html_content = self.current_signature_html()
         salutation = html.escape(render_template(salutation_template, row, email, name))
         salutation_html = (
             f"<p style=\"margin:0 0 14px 0; line-height:1.45; "
@@ -1197,7 +1302,8 @@ class BulkMailerApp:
         row, email, name = contacts[0]
         subject = render_template(self.subject.get(), row, email, name)
         body = self.build_body(row, email, name)
-        messagebox.showinfo("第一封邮件预览", f"收件人：{email}\n主题：{subject}\n\n{body}")
+        html_note = "\n\n[HTML 签名已附加，实际发送时会保留网页/Foxmail 复制来的签名格式。]" if self.signature_html else ""
+        messagebox.showinfo("第一封邮件预览", f"收件人：{email}\n主题：{subject}\n\n{body}{html_note}")
 
     def smtp_settings(self):
         try:
@@ -1275,7 +1381,7 @@ class BulkMailerApp:
         body_content = self.body.get("1.0", END).strip()
         body_html_content = self.body_text_to_html()
         signature_content = self.signature.get("1.0", END).strip()
-        signature_html_content = self.signature_text_to_html(signature_content)
+        signature_html_content = self.current_signature_html(signature_content)
         self.stop_requested = False
         self.worker = threading.Thread(
             target=self.send_worker,
