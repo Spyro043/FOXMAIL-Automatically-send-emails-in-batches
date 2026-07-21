@@ -1,9 +1,13 @@
 import csv
 import ctypes
 import ctypes.wintypes
+from email.message import EmailMessage
+from email.utils import formataddr
 import html
 import os
 import re
+import smtplib
+import ssl
 import sys
 import threading
 import time
@@ -368,6 +372,36 @@ def build_mailto(email, subject, body=None):
     return f"mailto:{urllib.parse.quote(email)}?{query}"
 
 
+def wrap_html_document(html_body):
+    return (
+        "<!doctype html><html><head><meta charset=\"utf-8\"></head>"
+        f"<body>{html_body}</body></html>"
+    )
+
+
+def build_smtp_message(sender_email, sender_name, recipient_email, subject, plain_body, html_body):
+    message = EmailMessage()
+    message["From"] = formataddr((sender_name.strip() or sender_email, sender_email))
+    message["To"] = recipient_email
+    message["Subject"] = subject
+    message.set_content(normalize_email_body(plain_body))
+    message.add_alternative(wrap_html_document(html_body), subtype="html")
+    return message
+
+
+def open_smtp_connection(server, port, security):
+    security = (security or "SSL").upper()
+    timeout = 30
+    if security == "SSL":
+        return smtplib.SMTP_SSL(server, port, timeout=timeout, context=ssl.create_default_context())
+    smtp = smtplib.SMTP(server, port, timeout=timeout)
+    smtp.ehlo()
+    if security == "STARTTLS":
+        smtp.starttls(context=ssl.create_default_context())
+        smtp.ehlo()
+    return smtp
+
+
 def set_windows_clipboard(html_body, plain_text):
     if sys.platform != "win32":
         return False
@@ -553,6 +587,13 @@ class BulkMailerApp:
         self.file_path = StringVar()
         self.email_column = StringVar()
         self.name_column = StringVar()
+        self.send_mode = StringVar(value="SMTP直接发送")
+        self.smtp_server = StringVar(value="smtp.263.net")
+        self.smtp_port = StringVar(value="465")
+        self.smtp_security = StringVar(value="SSL")
+        self.smtp_user = StringVar()
+        self.smtp_password = StringVar()
+        self.sender_name = StringVar(value=AUTHOR_NAME)
         self.delay_seconds = StringVar(value="2")
         self.paste_wait_seconds = StringVar(value="2.5")
         self.subject = StringVar(value="您好")
@@ -603,6 +644,35 @@ class BulkMailerApp:
         ttk.Entry(options, textvariable=self.paste_wait_seconds, width=6).pack(side=LEFT, padx=6)
         ttk.Label(options, textvariable=self.selected_count_text, style="Count.TLabel").pack(side=RIGHT)
 
+        account = ttk.LabelFrame(shell, text="发送方式与 263 邮箱账号", padding=10)
+        account.pack(fill=X, pady=(0, 10))
+        account_row1 = ttk.Frame(account)
+        account_row1.pack(fill=X)
+        account_row2 = ttk.Frame(account)
+        account_row2.pack(fill=X, pady=(8, 0))
+        ttk.Label(account_row1, text="方式").pack(side=LEFT)
+        self.mode_combo = ttk.Combobox(
+            account_row1,
+            textvariable=self.send_mode,
+            state="readonly",
+            values=("SMTP直接发送", "Foxmail草稿模式"),
+            width=14,
+        )
+        self.mode_combo.pack(side=LEFT, padx=6)
+        ttk.Label(account_row1, text="发件邮箱").pack(side=LEFT, padx=(10, 4))
+        ttk.Entry(account_row1, textvariable=self.smtp_user, width=28).pack(side=LEFT)
+        ttk.Label(account_row1, text="密码/授权码").pack(side=LEFT, padx=(10, 4))
+        ttk.Entry(account_row1, textvariable=self.smtp_password, show="*", width=22).pack(side=LEFT)
+        ttk.Label(account_row1, text="发件人名").pack(side=LEFT, padx=(10, 4))
+        ttk.Entry(account_row1, textvariable=self.sender_name, width=18).pack(side=LEFT)
+        ttk.Label(account_row2, text="SMTP服务器").pack(side=LEFT)
+        ttk.Entry(account_row2, textvariable=self.smtp_server, width=22).pack(side=LEFT, padx=6)
+        ttk.Label(account_row2, text="端口").pack(side=LEFT, padx=(8, 4))
+        ttk.Entry(account_row2, textvariable=self.smtp_port, width=6).pack(side=LEFT)
+        ttk.Label(account_row2, text="加密").pack(side=LEFT, padx=(8, 4))
+        ttk.Combobox(account_row2, textvariable=self.smtp_security, state="readonly", values=("SSL", "STARTTLS", "无加密"), width=8).pack(side=LEFT)
+        ttk.Button(account_row2, text="测试登录", command=self.test_smtp_login).pack(side=LEFT, padx=10)
+
         editor = ttk.Frame(shell)
         editor.pack(fill=BOTH, expand=True)
 
@@ -627,7 +697,7 @@ class BulkMailerApp:
         ttk.Button(toolbar, text="I", command=self.apply_italic).pack(side=LEFT, padx=(6, 0))
         ttk.Button(toolbar, text="U", command=self.apply_underline).pack(side=LEFT, padx=(6, 0))
         ttk.Button(toolbar, text="颜色", command=self.apply_color).pack(side=LEFT, padx=6)
-        self.body = Text(left, height=12, wrap="word", relief="solid", borderwidth=1, padx=8, pady=8)
+        self.body = Text(left, height=8, wrap="word", relief="solid", borderwidth=1, padx=8, pady=8)
         self.body.pack(fill=BOTH, expand=True, pady=6)
         self.body.configure(font=(DEFAULT_BODY_FONT, 11))
         self.body.tag_configure("bold", font=(DEFAULT_BODY_FONT, 11, "bold"))
@@ -636,6 +706,14 @@ class BulkMailerApp:
         self.body.insert(
             "1.0",
             "这里填写您想发送给客户的邮件内容。\n\n祝好！",
+        )
+        ttk.Label(left, text="签名模板（SMTP 直接发送时自动追加）").pack(anchor="w", pady=(8, 0))
+        self.signature = Text(left, height=5, wrap="word", relief="solid", borderwidth=1, padx=8, pady=8)
+        self.signature.pack(fill=X, pady=6)
+        self.signature.configure(font=(DEFAULT_BODY_FONT, 10))
+        self.signature.insert(
+            "1.0",
+            "Best regards,\nSpyro Yu\nSenior Sales\nyuxl@tx-tec.com",
         )
 
         right = ttk.LabelFrame(editor, text="客户选择", padding=10)
@@ -680,7 +758,7 @@ class BulkMailerApp:
         action.pack(fill=X, pady=10)
         ttk.Button(action, text="重新读取", command=self.load_file).pack(side=LEFT)
         ttk.Button(action, text="预览第一封已选邮件", command=self.preview_first).pack(side=LEFT, padx=8)
-        ttk.Button(action, text="开始生成已选邮件", command=self.start_sending, style="Accent.TButton").pack(side=LEFT)
+        ttk.Button(action, text="开始处理已选邮件", command=self.start_sending, style="Accent.TButton").pack(side=LEFT)
         ttk.Button(action, text="停止", command=self.stop_sending).pack(side=LEFT, padx=8)
 
         log_frame = ttk.LabelFrame(shell, text="运行记录", padding=10)
@@ -823,17 +901,45 @@ class BulkMailerApp:
         lines = text.split("\n")
         return "\n".join(self.line_to_html(i + 1, line) for i, line in enumerate(lines))
 
-    def build_html_body(self, row, email, name, salutation_template=None, body_html_content=None):
+    def plain_text_to_html(self, text):
+        lines = (text or "").split("\n")
+        paragraphs = []
+        for line in lines:
+            if line.strip():
+                paragraphs.append(
+                    f"<p style=\"margin:0 0 8px 0; line-height:1.45; "
+                    f"font-family:{DEFAULT_BODY_FONT}; font-size:{DEFAULT_BODY_SIZE}pt; color:#000000;\">"
+                    f"{html.escape(line)}</p>"
+                )
+            else:
+                paragraphs.append("<p style=\"margin:0 0 8px 0;\"><br></p>")
+        return "\n".join(paragraphs)
+
+    def signature_text_to_html(self, signature_content=None):
+        if signature_content is None:
+            signature_content = self.signature.get("1.0", "end-1c")
+        signature_content = signature_content.strip()
+        if not signature_content:
+            return ""
+        return (
+            "<div style=\"margin-top:18px; padding-top:10px; border-top:1px solid #d9e1ea;\">"
+            + self.plain_text_to_html(signature_content)
+            + "</div>"
+        )
+
+    def build_html_body(self, row, email, name, salutation_template=None, body_html_content=None, signature_html_content=None):
         if salutation_template is None:
             salutation_template = self.salutation.get().strip()
         if body_html_content is None:
             body_html_content = self.body_text_to_html()
+        if signature_html_content is None:
+            signature_html_content = self.signature_text_to_html()
         salutation = html.escape(render_template(salutation_template, row, email, name))
         salutation_html = (
             f"<p style=\"margin:0 0 14px 0; line-height:1.45; "
             f"font-family:{DEFAULT_BODY_FONT}; font-size:{DEFAULT_BODY_SIZE}pt; color:#000000;\">{salutation}</p>"
         )
-        return salutation_html + body_html_content
+        return salutation_html + body_html_content + signature_html_content
 
     def log(self, text):
         self.log_box.insert(END, time.strftime("%H:%M:%S ") + text)
@@ -977,6 +1083,37 @@ class BulkMailerApp:
         body = self.build_body(row, email, name)
         messagebox.showinfo("第一封邮件预览", f"收件人：{email}\n主题：{subject}\n\n{body}")
 
+    def smtp_settings(self):
+        try:
+            port = int(self.smtp_port.get())
+        except ValueError:
+            raise ValueError("SMTP 端口必须是数字，例如 465。")
+        settings = {
+            "server": self.smtp_server.get().strip(),
+            "port": port,
+            "security": self.smtp_security.get(),
+            "user": self.smtp_user.get().strip(),
+            "password": self.smtp_password.get(),
+            "sender_name": self.sender_name.get().strip(),
+        }
+        if not settings["server"]:
+            raise ValueError("请填写 SMTP 服务器。")
+        if not settings["user"]:
+            raise ValueError("请填写发件邮箱。")
+        if not settings["password"]:
+            raise ValueError("请填写邮箱密码或授权码。")
+        return settings
+
+    def test_smtp_login(self):
+        try:
+            settings = self.smtp_settings()
+            with open_smtp_connection(settings["server"], settings["port"], settings["security"]) as smtp:
+                smtp.login(settings["user"], settings["password"])
+        except Exception as exc:
+            messagebox.showerror("SMTP 登录失败", str(exc))
+            return
+        messagebox.showinfo("SMTP 登录成功", "263 邮箱 SMTP 登录成功，可以直接发送。")
+
     def start_sending(self):
         if self.worker and self.worker.is_alive():
             messagebox.showinfo("正在运行", "批量生成任务正在运行。")
@@ -987,12 +1124,25 @@ class BulkMailerApp:
         if not contacts:
             messagebox.showwarning("没有已选邮箱", "请先在客户列表中选择要发送的有效邮箱。")
             return
-        if not messagebox.askyesno(
-            "确认生成邮件",
-            f"将为 {len(contacts)} 个有效邮箱逐封打开邮件编辑窗口，并自动粘贴带格式正文。\n\n"
-            "请确认 Foxmail 已设为 Windows 默认邮件客户端。生成过程中不要切换窗口，以免粘贴到其他地方。\n\n"
-            "如果你的电脑打开 Foxmail 较慢，可以把“粘贴等待秒”调大一些。",
-        ):
+        send_mode = self.send_mode.get()
+        smtp_settings = None
+        if send_mode == "SMTP直接发送":
+            try:
+                smtp_settings = self.smtp_settings()
+            except ValueError as exc:
+                messagebox.showwarning("SMTP 设置不完整", str(exc))
+                return
+            confirm_text = (
+                f"将通过 263 SMTP 直接发送 {len(contacts)} 封邮件。\n\n"
+                "这会真正发出邮件，不会打开 Foxmail 草稿窗口。请先确认收件人、主题、正文和签名。"
+            )
+        else:
+            confirm_text = (
+                f"将为 {len(contacts)} 个有效邮箱逐封打开邮件编辑窗口，并自动粘贴带格式正文。\n\n"
+                "请确认 Foxmail 已设为 Windows 默认邮件客户端。生成过程中不要切换窗口，以免粘贴到其他地方。\n\n"
+                "如果你的电脑打开 Foxmail 较慢，可以把“粘贴等待秒”调大一些。"
+            )
+        if not messagebox.askyesno("确认发送/生成邮件", confirm_text):
             return
         try:
             delay = max(0.5, float(self.delay_seconds.get()))
@@ -1008,23 +1158,77 @@ class BulkMailerApp:
         salutation_template = self.salutation.get().strip()
         body_content = self.body.get("1.0", END).strip()
         body_html_content = self.body_text_to_html()
+        signature_content = self.signature.get("1.0", END).strip()
+        signature_html_content = self.signature_text_to_html(signature_content)
         self.stop_requested = False
         self.worker = threading.Thread(
             target=self.send_worker,
-            args=(contacts, delay, paste_wait, subject_template, salutation_template, body_content, body_html_content),
+            args=(
+                contacts,
+                delay,
+                paste_wait,
+                subject_template,
+                salutation_template,
+                body_content,
+                body_html_content,
+                signature_content,
+                signature_html_content,
+                send_mode,
+                smtp_settings,
+            ),
             daemon=True,
         )
         self.worker.start()
 
-    def send_worker(self, contacts, delay, paste_wait, subject_template, salutation_template, body_content, body_html_content):
+    def send_worker(
+        self,
+        contacts,
+        delay,
+        paste_wait,
+        subject_template,
+        salutation_template,
+        body_content,
+        body_html_content,
+        signature_content,
+        signature_html_content,
+        send_mode,
+        smtp_settings,
+    ):
         total = len(contacts)
+        smtp = None
+        if send_mode == "SMTP直接发送":
+            try:
+                smtp = open_smtp_connection(smtp_settings["server"], smtp_settings["port"], smtp_settings["security"])
+                smtp.login(smtp_settings["user"], smtp_settings["password"])
+                self.log("SMTP 登录成功，开始直接发送。")
+            except Exception as exc:
+                self.log(f"SMTP 登录失败：{exc}")
+                return
         for index, (row, email, name) in enumerate(contacts, start=1):
             if self.stop_requested:
                 self.log("已停止。")
+                if smtp:
+                    smtp.quit()
                 return
             subject = render_template(subject_template, row, email, name)
-            plain_body = self.build_body(row, email, name, salutation_template, body_content)
-            html_body = self.build_html_body(row, email, name, salutation_template, body_html_content)
+            plain_body = self.build_body(row, email, name, salutation_template, body_content, signature_content)
+            html_body = self.build_html_body(row, email, name, salutation_template, body_html_content, signature_html_content)
+            if send_mode == "SMTP直接发送":
+                try:
+                    message = build_smtp_message(
+                        smtp_settings["user"],
+                        smtp_settings["sender_name"],
+                        email,
+                        subject,
+                        plain_body,
+                        html_body,
+                    )
+                    smtp.send_message(message)
+                    self.log(f"已发送 {index}/{total}：{email}")
+                except Exception as exc:
+                    self.log(f"发送失败 {index}/{total}：{email}；{exc}")
+                time.sleep(delay)
+                continue
             copied = set_windows_clipboard(html_body, plain_body)
             url = build_mailto(email, subject)
             try:
@@ -1037,19 +1241,33 @@ class BulkMailerApp:
             else:
                 self.log(f"已生成 {index}/{total}：{email}；请手动粘贴正文")
             time.sleep(delay)
-        self.log("全部邮件窗口已生成。请在 Foxmail 中检查并发送。")
+        if smtp:
+            try:
+                smtp.quit()
+            except Exception:
+                pass
+            self.log("SMTP 发送任务完成。")
+        else:
+            self.log("全部邮件窗口已生成。请在 Foxmail 中检查并发送。")
 
     def stop_sending(self):
         self.stop_requested = True
 
-    def build_body(self, row, email, name, salutation_template=None, body_content=None):
+    def build_body(self, row, email, name, salutation_template=None, body_content=None, signature_content=None):
         if salutation_template is None:
             salutation_template = self.salutation.get().strip()
         if body_content is None:
             body_content = self.body.get("1.0", END).strip()
+        if signature_content is None:
+            signature_content = self.signature.get("1.0", END).strip()
         salutation = render_template(salutation_template, row, email, name)
         content = body_content.strip()
-        return f"{salutation}\n\n{content}" if content else salutation
+        parts = [salutation]
+        if content:
+            parts.append(content)
+        if signature_content:
+            parts.append(signature_content)
+        return "\n\n".join(parts)
 
 
 def main():
