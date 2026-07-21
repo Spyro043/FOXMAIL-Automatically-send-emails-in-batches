@@ -5,7 +5,6 @@ import tempfile
 import threading
 import time
 import urllib.parse
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tkinter import Tk, filedialog, messagebox
 
@@ -24,6 +23,7 @@ from foxmail_bulk_mailer import (
 APP_TITLE = "Foxmail 批量邮件工作台"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+SERVER = None
 
 
 HTML_PAGE = r"""<!doctype html>
@@ -682,13 +682,50 @@ class MailStudioHandler(BaseHTTPRequestHandler):
             json_response(self, {"error": str(exc)}, 500)
 
 
-def run_server():
-    server = ThreadingHTTPServer((DEFAULT_HOST, DEFAULT_PORT), MailStudioHandler)
-    url = f"http://{DEFAULT_HOST}:{DEFAULT_PORT}/"
-    threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-    print(f"{APP_TITLE} 已启动：{url}")
+def find_available_server():
+    for port in range(DEFAULT_PORT, DEFAULT_PORT + 20):
+        try:
+            server = ThreadingHTTPServer((DEFAULT_HOST, port), MailStudioHandler)
+            return server, port
+        except OSError:
+            continue
+    raise OSError("无法启动本地服务，请检查端口占用。")
+
+
+def run_server_only(server):
     server.serve_forever()
 
 
+def run_desktop_app():
+    global SERVER
+    SERVER, port = find_available_server()
+    url = f"http://{DEFAULT_HOST}:{port}/"
+    threading.Thread(target=run_server_only, args=(SERVER,), daemon=True).start()
+    try:
+        import webview
+
+        window = webview.create_window(
+            APP_TITLE,
+            url,
+            width=1480,
+            height=920,
+            min_size=(1100, 720),
+            text_select=True,
+        )
+        webview.start(gui="qt", debug=False)
+    except Exception:
+        import webbrowser
+
+        webbrowser.open(url)
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            pass
+    finally:
+        if SERVER:
+            SERVER.shutdown()
+
+
 if __name__ == "__main__":
-    run_server()
+    run_desktop_app()

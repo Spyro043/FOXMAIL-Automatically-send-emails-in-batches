@@ -124,3 +124,5 @@ python -m PyInstaller --noconsole --onefile --name "Foxmail批量邮件工作台
 生成文件在 `dist/Foxmail批量邮件工作台.exe`。
 
 新版工作台使用浏览器富文本编辑器作为正文编辑区，支持在正文中直接粘贴网页签名、图片、超链接和带背景色的 HTML 内容，并支持附件随 SMTP 邮件发送。
+
+工作台会优先在独立桌面窗口中打开，而不是跳转到浏览器。它使用系统 WebView/Edge WebView2 这类浏览器内核来提供接近 Foxmail 的富文本编辑能力。正式分发给多台电脑时，建议制作带 WebView2 Runtime 的安装包，或后续升级为自带浏览器内核的 Qt WebEngine 版本。
