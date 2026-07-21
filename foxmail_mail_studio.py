@@ -104,21 +104,30 @@ HTML_PAGE = r"""<!doctype html>
     }
     .toolbar button { min-width: 34px; padding: 0 9px; }
     .toolbar input[type="color"] { width: 40px; padding: 3px; }
-    #editor {
+    .rich-editor {
       min-height: 360px;
       max-height: 620px;
       overflow: auto;
       padding: 18px;
       border: 1px solid var(--line);
-      border-radius: 0 0 8px 8px;
+      border-radius: 8px;
       background: white;
       outline: none;
       line-height: 1.45;
       font-family: Arial, sans-serif;
       font-size: 14px;
     }
-    #editor img { max-width: 720px; height: auto; }
-    #editor a { color: #0b57d0; text-decoration: underline; }
+    #signatureEditor {
+      min-height: 220px;
+      max-height: 420px;
+      margin-top: 8px;
+    }
+    #editor { border-radius: 0 0 8px 8px; }
+    .rich-editor img { max-width: 720px; height: auto; }
+    .rich-editor a { color: #0b57d0; text-decoration: underline; }
+    .section-title { display: flex; align-items: center; justify-content: space-between; margin-top: 14px; gap: 8px; }
+    .section-title h2 { margin: 0; }
+    .section-actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .hint { color: var(--muted); font-size: 12px; margin-top: 6px; }
     .split { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .dropzone {
@@ -196,13 +205,25 @@ HTML_PAGE = r"""<!doctype html>
           <button onclick="clearEditor()" class="danger">清空正文</button>
           <input id="inlinePicker" type="file" accept="image/*" multiple hidden onchange="insertImagesFromInput(this.files)">
         </div>
-        <div id="editor" contenteditable="true">
+        <div id="editor" class="rich-editor" contenteditable="true">
           <p>这里填写您想发送给客户的邮件内容。</p>
           <p>祝好！</p>
           <p><br></p>
           <p>你可以直接把网页签名、图片、带链接文字复制粘贴到这里。</p>
         </div>
         <div class="hint">正文编辑区支持 Ctrl+V 粘贴网页签名、图片、超链接。图片会按当前位置进入正文，并随 SMTP 邮件内嵌发送。</div>
+
+        <div class="section-title">
+          <h2>签名区域</h2>
+          <div class="section-actions">
+            <button onclick="focusSignature()">粘贴/编辑签名</button>
+            <button onclick="clearSignature()" class="danger">清空签名</button>
+          </div>
+        </div>
+        <div id="signatureEditor" class="rich-editor" contenteditable="true">
+          <p><br></p>
+        </div>
+        <div class="hint">签名区域是单独的富文本框，可以直接 Ctrl+V 粘贴网页签名、图片、超链接和背景样式；SMTP 发送时会自动追加到正文后面。</div>
 
         <div class="split" style="margin-top:12px">
           <div>
@@ -245,10 +266,18 @@ HTML_PAGE = r"""<!doctype html>
 <script>
 let contacts = [];
 let attachments = [];
+let activeEditorId = 'editor';
 
 function $(id) { return document.getElementById(id); }
 function log(text) { $('log').textContent += "\\n" + text; $('log').scrollTop = $('log').scrollHeight; }
-function cmd(name, value = null) { document.execCommand(name, false, value); $('editor').focus(); }
+function activeEditor() { return $(activeEditorId) || $('editor'); }
+function rememberEditor(editorId) { activeEditorId = editorId; }
+function focusSignature() { rememberEditor('signatureEditor'); $('signatureEditor').focus(); }
+function cmd(name, value = null) {
+  activeEditor().focus();
+  document.execCommand(name, false, value);
+  activeEditor().focus();
+}
 
 function fileToDataURL(file) {
   return new Promise((resolve, reject) => {
@@ -261,8 +290,9 @@ function fileToDataURL(file) {
 
 async function insertImageFile(file) {
   const dataUrl = await fileToDataURL(file);
+  activeEditor().focus();
   document.execCommand('insertHTML', false, `<img src="${dataUrl}" alt="${escapeHtml(file.name)}">`);
-  $('editor').focus();
+  activeEditor().focus();
 }
 
 async function insertImagesFromInput(files) {
@@ -277,32 +307,43 @@ function pickInlineImage() { $('inlinePicker').click(); }
 function insertLink() {
   const url = prompt('请输入链接地址，例如 https://example.com');
   if (!url) return;
+  activeEditor().focus();
   const selection = window.getSelection().toString();
   if (!selection) {
     document.execCommand('insertHTML', false, `<a href="${escapeHtml(url)}">${escapeHtml(url)}</a>`);
   } else {
     document.execCommand('createLink', false, url);
   }
-  $('editor').focus();
+  activeEditor().focus();
 }
 
 function clearEditor() {
   if (confirm('确认清空正文？')) $('editor').innerHTML = '';
 }
 
+function clearSignature() {
+  if (confirm('确认清空签名？')) $('signatureEditor').innerHTML = '<p><br></p>';
+}
+
 function escapeHtml(text) {
   return String(text).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
 }
 
-$('editor').addEventListener('paste', async (event) => {
-  const items = Array.from(event.clipboardData?.items || []);
-  const imageItems = items.filter(item => item.kind === 'file' && item.type.startsWith('image/'));
-  if (imageItems.length) {
-    event.preventDefault();
-    for (const item of imageItems) await insertImageFile(item.getAsFile());
-    return;
-  }
-});
+for (const editorId of ['editor', 'signatureEditor']) {
+  $(editorId).addEventListener('focus', () => rememberEditor(editorId));
+  $(editorId).addEventListener('click', () => rememberEditor(editorId));
+  $(editorId).addEventListener('paste', async (event) => {
+    rememberEditor(editorId);
+    const items = Array.from(event.clipboardData?.items || []);
+    const hasHtml = items.some(item => item.kind === 'string' && item.type === 'text/html');
+    const imageItems = items.filter(item => item.kind === 'file' && item.type.startsWith('image/'));
+    if (imageItems.length && !hasHtml) {
+      event.preventDefault();
+      for (const item of imageItems) await insertImageFile(item.getAsFile());
+      return;
+    }
+  });
+}
 
 function addAttachments(files) {
   for (const file of Array.from(files || [])) {
@@ -327,7 +368,7 @@ for (const eventName of ['dragleave','drop']) {
 }
 $('attachmentDrop').addEventListener('drop', e => addAttachments(e.dataTransfer.files));
 document.addEventListener('paste', e => {
-  if (document.activeElement === $('editor')) return;
+  if (document.activeElement?.classList?.contains('rich-editor')) return;
   const files = Array.from(e.clipboardData?.files || []);
   if (files.length) addAttachments(files);
 });
@@ -345,7 +386,7 @@ async function api(path, data = null) {
 
 async function selectContactsFile() {
   try {
-    const result = await api('/api/select_contacts_file');
+    const result = await api('/api/select_contacts_file', {});
     contacts = result.contacts;
     renderContacts();
     $('log').textContent = `已读取 ${contacts.length} 条客户记录：${result.file}`;
@@ -411,6 +452,25 @@ async function attachmentsPayload() {
 
 function selectedContacts() { return contacts.filter(c => c.valid && c.selected); }
 
+function normalizedHtml(editor) {
+  const html = editor.innerHTML.trim();
+  if (!html || html === '<br>' || html === '<p><br></p>') return '';
+  return html;
+}
+
+function combinedBodyHtml() {
+  const body = normalizedHtml($('editor'));
+  const signature = normalizedHtml($('signatureEditor'));
+  if (!signature) return body;
+  return `${body}<div class="mail-signature" style="margin-top:18px;">${signature}</div>`;
+}
+
+function combinedBodyText() {
+  const body = $('editor').innerText.trim();
+  const signature = $('signatureEditor').innerText.trim();
+  return signature ? `${body}\n\n${signature}` : body;
+}
+
 async function previewFirst() {
   const first = selectedContacts()[0];
   if (!first) return alert('请先选择有效客户。');
@@ -418,8 +478,8 @@ async function previewFirst() {
     contact: first,
     subject_template: $('subject').value,
     salutation_template: $('salutation').value,
-    body_html: $('editor').innerHTML,
-    body_text: $('editor').innerText
+    body_html: combinedBodyHtml(),
+    body_text: combinedBodyText()
   });
   const preview = window.open('', '_blank', 'width=820,height=720');
   preview.document.write(result.html);
@@ -435,8 +495,8 @@ async function exportFirstEml() {
       contact: first,
       subject_template: $('subject').value,
       salutation_template: $('salutation').value,
-      body_html: $('editor').innerHTML,
-      body_text: $('editor').innerText,
+      body_html: combinedBodyHtml(),
+      body_text: combinedBodyText(),
       attachments: await attachmentsPayload()
     });
     alert('已导出 EML：' + result.file);
@@ -454,8 +514,8 @@ async function sendSelected() {
       contacts: selected,
       subject_template: $('subject').value,
       salutation_template: $('salutation').value,
-      body_html: $('editor').innerHTML,
-      body_text: $('editor').innerText,
+      body_html: combinedBodyHtml(),
+      body_text: combinedBodyText(),
       delay: Number($('delay').value || 2),
       attachments: await attachmentsPayload()
     });

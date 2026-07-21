@@ -1,8 +1,8 @@
 __pycache__/
 *.py[cod]
 build/
-dist/Foxmail批量邮件工作台/
-dist/*完整独立版.zip
+dist/
+*.spec
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
