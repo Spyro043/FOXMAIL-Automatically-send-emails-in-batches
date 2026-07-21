@@ -502,7 +502,34 @@ def embed_html_images(html_body):
     return pattern.sub(replace_src, html_body), related_images
 
 
-def build_smtp_message(sender_email, sender_name, recipient_email, subject, plain_body, html_body):
+def read_file_payload(path):
+    with open(path, "rb") as handle:
+        data = handle.read()
+    content_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    maintype, subtype = content_type.split("/", 1)
+    return data, maintype, subtype
+
+
+def inline_images_to_html(image_paths):
+    blocks = []
+    for index, path in enumerate(image_paths or [], start=1):
+        if not os.path.exists(path):
+            continue
+        src = pathlib_path_to_file_url(path)
+        blocks.append(
+            f"<p style=\"margin:14px 0 14px 0;\">"
+            f"<img src=\"{html.escape(src, quote=True)}\" "
+            f"alt=\"inline-image-{index}\" style=\"max-width:680px; height:auto; display:block;\"></p>"
+        )
+    return "\n".join(blocks)
+
+
+def pathlib_path_to_file_url(path):
+    absolute = os.path.abspath(path)
+    return urllib.parse.urljoin("file:", urllib.request.pathname2url(absolute))
+
+
+def build_smtp_message(sender_email, sender_name, recipient_email, subject, plain_body, html_body, attachment_paths=None):
     message = EmailMessage()
     message["From"] = formataddr((sender_name.strip() or sender_email, sender_email))
     message["To"] = recipient_email
@@ -518,6 +545,11 @@ def build_smtp_message(sender_email, sender_name, recipient_email, subject, plai
             subtype=image["subtype"],
             cid=f"<{image['cid']}>",
         )
+    for path in attachment_paths or []:
+        if not os.path.exists(path):
+            continue
+        data, maintype, subtype = read_file_payload(path)
+        message.add_attachment(data, maintype=maintype, subtype=subtype, filename=os.path.basename(path))
     return message
 
 
@@ -814,6 +846,8 @@ class BulkMailerApp:
         self.editor_size = StringVar(value=DEFAULT_BODY_SIZE)
         self.signature_html_status = StringVar(value="未导入 HTML 签名")
         self.signature_html = ""
+        self.attachment_paths = []
+        self.inline_image_paths = []
         self.headers = []
         self.rows = []
         self.selected_indices = set()
@@ -951,6 +985,7 @@ class BulkMailerApp:
         signature_tools.pack(fill=X, pady=(4, 0))
         ttk.Button(signature_tools, text="从剪贴板导入 HTML 签名", command=self.import_html_signature).pack(side=LEFT)
         ttk.Button(signature_tools, text="清除 HTML 签名", command=self.clear_html_signature).pack(side=LEFT, padx=6)
+        ttk.Button(signature_tools, text="诊断 HTML 签名", command=self.diagnose_html_signature).pack(side=LEFT)
         self.signature = Text(left, height=5, wrap="word", relief="solid", borderwidth=1, padx=8, pady=8)
         self.signature.pack(fill=X, pady=6)
         self.signature.configure(font=(DEFAULT_BODY_FONT, 10))
@@ -958,6 +993,21 @@ class BulkMailerApp:
             "1.0",
             "Best regards,\nSpyro Yu\nSenior Sales\nyuxl@tx-tec.com",
         )
+
+        media = ttk.LabelFrame(left, text="附件与正文图片（SMTP 直接发送）", padding=8)
+        media.pack(fill=X, pady=(8, 0))
+        media_actions = ttk.Frame(media)
+        media_actions.pack(fill=X)
+        ttk.Button(media_actions, text="添加附件", command=self.add_attachments).pack(side=LEFT)
+        ttk.Button(media_actions, text="清空附件", command=self.clear_attachments).pack(side=LEFT, padx=6)
+        ttk.Button(media_actions, text="添加正文图片", command=self.add_inline_images).pack(side=LEFT, padx=(14, 0))
+        ttk.Button(media_actions, text="清空正文图片", command=self.clear_inline_images).pack(side=LEFT, padx=6)
+        media_lists = ttk.Frame(media)
+        media_lists.pack(fill=X, pady=(6, 0))
+        self.attachment_list = Listbox(media_lists, height=3, relief="solid", borderwidth=1)
+        self.attachment_list.pack(side=LEFT, fill=X, expand=True, padx=(0, 6))
+        self.inline_image_list = Listbox(media_lists, height=3, relief="solid", borderwidth=1)
+        self.inline_image_list.pack(side=LEFT, fill=X, expand=True, padx=(6, 0))
 
         right = ttk.LabelFrame(editor, text="客户选择", padding=10)
         right.pack(side=RIGHT, fill=BOTH, expand=True)
@@ -1063,13 +1113,56 @@ class BulkMailerApp:
                     selectbackground=palette["accent"],
                     selectforeground="#ffffff",
                 )
-        if hasattr(self, "log_box"):
-            self.log_box.configure(
+        for widget_name in ("log_box", "attachment_list", "inline_image_list"):
+            widget = getattr(self, widget_name, None)
+            if widget:
+                widget.configure(
                 background=palette["field"],
                 foreground=palette["text"],
                 selectbackground=palette["accent"],
                 selectforeground="#ffffff",
             )
+
+    def refresh_media_lists(self):
+        if hasattr(self, "attachment_list"):
+            self.attachment_list.delete(0, END)
+            for path in self.attachment_paths:
+                self.attachment_list.insert(END, os.path.basename(path))
+        if hasattr(self, "inline_image_list"):
+            self.inline_image_list.delete(0, END)
+            for path in self.inline_image_paths:
+                self.inline_image_list.insert(END, os.path.basename(path))
+
+    def add_attachments(self):
+        paths = filedialog.askopenfilenames(title="选择邮件附件")
+        for path in paths:
+            if path and path not in self.attachment_paths:
+                self.attachment_paths.append(path)
+        self.refresh_media_lists()
+        if paths:
+            self.log(f"已添加 {len(paths)} 个附件。")
+
+    def clear_attachments(self):
+        self.attachment_paths.clear()
+        self.refresh_media_lists()
+        self.log("已清空附件。")
+
+    def add_inline_images(self):
+        paths = filedialog.askopenfilenames(
+            title="选择插入正文的图片",
+            filetypes=[("Images", "*.png *.jpg *.jpeg *.gif *.bmp *.webp"), ("All files", "*.*")],
+        )
+        for path in paths:
+            if path and path not in self.inline_image_paths:
+                self.inline_image_paths.append(path)
+        self.refresh_media_lists()
+        if paths:
+            self.log(f"已添加 {len(paths)} 张正文图片。")
+
+    def clear_inline_images(self):
+        self.inline_image_paths.clear()
+        self.refresh_media_lists()
+        self.log("已清空正文图片。")
 
     def selected_text_range(self):
         try:
@@ -1169,6 +1262,25 @@ class BulkMailerApp:
         self.signature_html = ""
         self.signature_html_status.set("未导入 HTML 签名")
         self.log("已清除 HTML 签名，将使用文本签名模板。")
+
+    def diagnose_html_signature(self):
+        if not self.signature_html:
+            messagebox.showinfo("HTML 签名诊断", "还没有导入 HTML 签名。")
+            return
+        image_sources = re.findall(r"<img\b[^>]*\bsrc\s*=\s*['\"](.*?)['\"]", self.signature_html, flags=re.I | re.S)
+        links = re.findall(r"<a\b[^>]*\bhref\s*=\s*['\"](.*?)['\"]", self.signature_html, flags=re.I | re.S)
+        lines = [
+            f"HTML 长度：{len(self.signature_html)} 字符",
+            f"图片数量：{len(image_sources)}",
+            f"链接数量：{len(links)}",
+            "",
+            "前几个图片地址：",
+        ]
+        if image_sources:
+            lines.extend(html.unescape(src)[:160] for src in image_sources[:5])
+        else:
+            lines.append("未发现 <img src=...>。如果你肉眼看到图片，但这里没有图片，说明网页复制没有把图片作为 HTML 资源放进剪贴板。")
+        messagebox.showinfo("HTML 签名诊断", "\n".join(lines))
 
     def style_from_tags(self, tags):
         styles = {
@@ -1485,8 +1597,12 @@ class BulkMailerApp:
         salutation_template = self.salutation.get().strip()
         body_content = self.body.get("1.0", END).strip()
         body_html_content = self.body_text_to_html()
+        inline_images_html = inline_images_to_html(self.inline_image_paths)
+        if inline_images_html:
+            body_html_content = body_html_content + inline_images_html
         signature_content = self.signature.get("1.0", END).strip()
         signature_html_content = self.current_signature_html(signature_content)
+        attachment_paths = list(self.attachment_paths)
         self.stop_requested = False
         self.worker = threading.Thread(
             target=self.send_worker,
@@ -1502,6 +1618,7 @@ class BulkMailerApp:
                 signature_html_content,
                 send_mode,
                 smtp_settings,
+                attachment_paths,
             ),
             daemon=True,
         )
@@ -1520,6 +1637,7 @@ class BulkMailerApp:
         signature_html_content,
         send_mode,
         smtp_settings,
+        attachment_paths,
     ):
         total = len(contacts)
         smtp = None
@@ -1549,6 +1667,7 @@ class BulkMailerApp:
                         subject,
                         plain_body,
                         html_body,
+                        attachment_paths,
                     )
                     smtp.send_message(message)
                     self.log(f"已发送 {index}/{total}：{email}")
