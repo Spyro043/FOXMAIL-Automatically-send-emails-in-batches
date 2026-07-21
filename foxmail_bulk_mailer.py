@@ -15,7 +15,7 @@ import urllib.parse
 import webbrowser
 import zipfile
 from string import Formatter
-from tkinter import BOTH, END, LEFT, RIGHT, X, Button, Entry, Frame, Label, Listbox, StringVar, Text, Tk, colorchooser, filedialog, font, messagebox, ttk
+from tkinter import BOTH, END, LEFT, RIGHT, X, Button, Canvas, Entry, Frame, Label, Listbox, StringVar, Text, Tk, colorchooser, filedialog, font, messagebox, ttk
 from xml.etree import ElementTree as ET
 
 
@@ -615,8 +615,23 @@ class BulkMailerApp:
     def build_ui(self):
         self.configure_style()
 
-        shell = ttk.Frame(self.root, padding=14)
-        shell.pack(fill=BOTH, expand=True)
+        page = ttk.Frame(self.root)
+        page.pack(fill=BOTH, expand=True)
+        self.page_canvas = Canvas(page, highlightthickness=0, background="#f4f6f8")
+        page_scrollbar = ttk.Scrollbar(page, orient="vertical", command=self.page_canvas.yview)
+        self.page_canvas.configure(yscrollcommand=page_scrollbar.set)
+        page_scrollbar.pack(side=RIGHT, fill="y")
+        self.page_canvas.pack(side=LEFT, fill=BOTH, expand=True)
+
+        shell = ttk.Frame(self.page_canvas, padding=14)
+        self.page_window = self.page_canvas.create_window((0, 0), window=shell, anchor="nw")
+        shell.bind("<Configure>", self.update_page_scrollregion)
+        self.page_canvas.bind("<Configure>", self.resize_page_window)
+        self.page_canvas.bind_all("<MouseWheel>", self.on_mousewheel)
+        self.root.bind("<Prior>", lambda _event: self.page_canvas.yview_scroll(-1, "pages"))
+        self.root.bind("<Next>", lambda _event: self.page_canvas.yview_scroll(1, "pages"))
+        self.root.bind("<Home>", lambda _event: self.page_canvas.yview_moveto(0))
+        self.root.bind("<End>", lambda _event: self.page_canvas.yview_moveto(1))
 
         header = ttk.Frame(shell)
         header.pack(fill=X)
@@ -769,6 +784,15 @@ class BulkMailerApp:
         footer.pack(fill=X)
         ttk.Label(footer, text=f"GitHub: {GITHUB_REPO_URL}", style="Link.TLabel").pack(side=LEFT)
         ttk.Label(footer, text=f"Powered by {AUTHOR_NAME}", style="Muted.TLabel").pack(side=RIGHT)
+
+    def update_page_scrollregion(self, _event=None):
+        self.page_canvas.configure(scrollregion=self.page_canvas.bbox("all"))
+
+    def resize_page_window(self, event):
+        self.page_canvas.itemconfigure(self.page_window, width=event.width)
+
+    def on_mousewheel(self, event):
+        self.page_canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
 
     def configure_style(self):
         style = ttk.Style()
