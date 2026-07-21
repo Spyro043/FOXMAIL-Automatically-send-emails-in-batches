@@ -112,3 +112,15 @@ python -m PyInstaller --noconsole --onefile --name "Foxmail批量邮件助手" f
 ```
 
 生成文件在 `dist/Foxmail批量邮件助手.exe`。
+
+## 新版邮件工作台
+
+如果需要更接近 Foxmail 写邮件窗口的体验，请使用新版工作台：
+
+```powershell
+python -m PyInstaller --noconsole --onefile --name "Foxmail批量邮件工作台" foxmail_mail_studio.py
+```
+
+生成文件在 `dist/Foxmail批量邮件工作台.exe`。
+
+新版工作台使用浏览器富文本编辑器作为正文编辑区，支持在正文中直接粘贴网页签名、图片、超链接和带背景色的 HTML 内容，并支持附件随 SMTP 邮件发送。
