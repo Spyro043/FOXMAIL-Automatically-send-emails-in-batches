@@ -1,9 +1,11 @@
 import csv
 import ctypes
 import ctypes.wintypes
+import base64
 from email.message import EmailMessage
-from email.utils import formataddr
+from email.utils import formataddr, make_msgid
 import html
+import mimetypes
 import os
 import re
 import smtplib
@@ -12,6 +14,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import urllib.request
 import webbrowser
 import zipfile
 from string import Formatter
@@ -433,13 +436,88 @@ def wrap_html_document(html_body):
     )
 
 
+def image_subtype_from_content_type(content_type, fallback_path=""):
+    if content_type and "/" in content_type:
+        return content_type.split("/", 1)[1].split(";", 1)[0].strip() or "png"
+    guessed = mimetypes.guess_type(fallback_path)[0] or "image/png"
+    return guessed.split("/", 1)[1]
+
+
+def load_image_reference(src):
+    src = html.unescape((src or "").strip())
+    if not src or src.lower().startswith("cid:"):
+        return None
+
+    data_match = re.match(r"data:(image/[^;]+);base64,(.+)", src, flags=re.I | re.S)
+    if data_match:
+        try:
+            return base64.b64decode(data_match.group(2)), image_subtype_from_content_type(data_match.group(1))
+        except Exception:
+            return None
+
+    if src.lower().startswith(("http://", "https://")):
+        try:
+            request = urllib.request.Request(src, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(request, timeout=20) as response:
+                content_type = response.headers.get("Content-Type", "")
+                return response.read(), image_subtype_from_content_type(content_type, src)
+        except Exception:
+            return None
+
+    parsed = urllib.parse.urlparse(src)
+    if parsed.scheme.lower() == "file":
+        path = urllib.request.url2pathname(parsed.path)
+        if re.match(r"^/[A-Za-z]:/", path):
+            path = path[1:]
+    else:
+        path = src
+    path = os.path.expandvars(os.path.expanduser(path))
+    if os.path.exists(path):
+        try:
+            with open(path, "rb") as handle:
+                return handle.read(), image_subtype_from_content_type("", path)
+        except Exception:
+            return None
+    return None
+
+
+def embed_html_images(html_body):
+    related_images = []
+
+    def replace_src(match):
+        quote = match.group("quote")
+        src = match.group("src")
+        image = load_image_reference(src)
+        if not image:
+            return match.group(0)
+        data, subtype = image
+        cid = make_msgid(domain="foxmail-bulk-mailer.local")[1:-1]
+        related_images.append({"cid": cid, "data": data, "subtype": subtype})
+        return f'{match.group("prefix")}{quote}cid:{cid}{quote}'
+
+    pattern = re.compile(
+        r"(?P<prefix><img\b[^>]*?\bsrc\s*=\s*)(?P<quote>['\"])(?P<src>.*?)(?P=quote)",
+        flags=re.I | re.S,
+    )
+    return pattern.sub(replace_src, html_body), related_images
+
+
 def build_smtp_message(sender_email, sender_name, recipient_email, subject, plain_body, html_body):
     message = EmailMessage()
     message["From"] = formataddr((sender_name.strip() or sender_email, sender_email))
     message["To"] = recipient_email
     message["Subject"] = subject
     message.set_content(normalize_email_body(plain_body))
-    message.add_alternative(wrap_html_document(html_body), subtype="html")
+    html_body, related_images = embed_html_images(wrap_html_document(html_body))
+    message.add_alternative(html_body, subtype="html")
+    html_part = message.get_payload()[-1]
+    for image in related_images:
+        html_part.add_related(
+            image["data"],
+            maintype="image",
+            subtype=image["subtype"],
+            cid=f"<{image['cid']}>",
+        )
     return message
 
 
@@ -565,15 +643,40 @@ def get_windows_clipboard_html():
         user32.CloseClipboard()
 
     text = raw.decode("utf-8", errors="replace")
+    source_match = re.search(r"SourceURL:(.+)", text)
+    source_url = source_match.group(1).strip() if source_match else ""
     start_match = re.search(r"StartFragment:(\d+)", text)
     end_match = re.search(r"EndFragment:(\d+)", text)
     if start_match and end_match:
         start = int(start_match.group(1))
         end = int(end_match.group(1))
-        return raw[start:end].decode("utf-8", errors="replace").strip()
+        fragment = raw[start:end].decode("utf-8", errors="replace").strip()
+        return resolve_relative_html_urls(fragment, source_url)
 
     body_match = re.search(r"<body[^>]*>(.*?)</body>", text, flags=re.I | re.S)
-    return (body_match.group(1) if body_match else text).strip()
+    fragment = (body_match.group(1) if body_match else text).strip()
+    return resolve_relative_html_urls(fragment, source_url)
+
+
+def resolve_relative_html_urls(html_text, source_url):
+    if not source_url:
+        return html_text
+
+    def replace_url(match):
+        attr = match.group("attr")
+        quote = match.group("quote")
+        value = html.unescape(match.group("value").strip())
+        if not value or re.match(r"^(https?:|file:|cid:|data:|mailto:|tel:)", value, flags=re.I):
+            return match.group(0)
+        absolute = urllib.parse.urljoin(source_url, value)
+        return f"{attr}={quote}{html.escape(absolute, quote=True)}{quote}"
+
+    return re.sub(
+        r"(?P<attr>\b(?:src|href)\s*)=\s*(?P<quote>['\"])(?P<value>.*?)(?P=quote)",
+        replace_url,
+        html_text,
+        flags=re.I | re.S,
+    )
 
 
 def send_ctrl_v():
@@ -1057,8 +1160,10 @@ class BulkMailerApp:
         plain_signature = self.html_to_plain_text(html_signature)
         self.signature.delete("1.0", END)
         self.signature.insert("1.0", plain_signature or "已导入 HTML 签名")
-        self.signature_html_status.set("已导入 HTML 签名，发送时优先使用")
-        self.log("已从剪贴板导入 HTML 签名。")
+        image_count = len(re.findall(r"<img\b", html_signature, flags=re.I))
+        link_count = len(re.findall(r"<a\b", html_signature, flags=re.I))
+        self.signature_html_status.set(f"已导入 HTML 签名：{image_count} 图 / {link_count} 链接")
+        self.log(f"已从剪贴板导入 HTML 签名：{image_count} 个图片引用，{link_count} 个链接。")
 
     def clear_html_signature(self):
         self.signature_html = ""
