@@ -1,20 +1,28 @@
 import base64
+import imaplib
 import json
 import os
 import tempfile
 import threading
 import time
 import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tkinter import Tk, filedialog, messagebox
+import xml.etree.ElementTree as ET
 
 from foxmail_bulk_mailer import (
     EMAIL_RE,
     build_smtp_message,
+    cell_value,
+    column_letters_to_index,
     detect_email_column,
     detect_name_column,
     open_smtp_connection,
+    read_csv_file,
     read_contacts,
+    read_shared_strings,
+    rows_from_table,
     render_template,
     salutation_name_from_contact,
 )
@@ -24,6 +32,20 @@ APP_TITLE = "Foxmail 批量邮件工作台"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 SERVER = None
+
+
+DEFAULT_SETTINGS = {
+    "server": "smtp.263.net",
+    "port": "465",
+    "security": "SSL",
+    "user": "",
+    "password": "",
+    "sender_name": "Spyro043",
+    "save_sent": "true",
+    "imap_server": "imap.263.net",
+    "imap_port": "993",
+    "signature_html": "<p><br></p>",
+}
 
 
 HTML_PAGE = r"""<!doctype html>
@@ -177,8 +199,21 @@ HTML_PAGE = r"""<!doctype html>
         <label>端口</label><input id="smtpPort" value="465" style="width:72px">
         <label>加密</label><select id="smtpSecurity"><option>SSL</option><option>STARTTLS</option><option>无加密</option></select>
         <button onclick="testLogin()">测试登录</button>
+        <button onclick="saveSettings()">保存配置</button>
         <button onclick="selectContactsFile()">选择 Excel/CSV 客户表</button>
         <span class="count" id="selectedCount">已选择 0 / 0</span>
+      </div>
+      <div class="row">
+        <label><input id="saveSent" type="checkbox" checked style="height:auto"> 保存到网页端已发送</label>
+        <label>IMAP</label><input id="imapServer" value="imap.263.net">
+        <label>端口</label><input id="imapPort" value="993" style="width:72px">
+        <span class="hint">SMTP 负责发出邮件；IMAP 负责把副本同步到 263 网页端已发送。</span>
+      </div>
+      <div class="row" id="importOptions" style="display:none">
+        <label>Sheet</label><select id="sheetSelect" onchange="refreshSheetColumns()"></select>
+        <label>邮箱列</label><select id="emailColumn"></select>
+        <label>客户名称列</label><select id="nameColumn"></select>
+        <button onclick="loadContactsFromSelection()">按选择读取客户</button>
       </div>
     </div>
 
@@ -239,6 +274,7 @@ HTML_PAGE = r"""<!doctype html>
               <button class="primary" onclick="previewFirst()">预览第一封</button>
               <button onclick="exportFirstEml()">导出第一封EML</button>
               <button class="good" onclick="sendSelected()">SMTP直接发送</button>
+              <button onclick="resumeUnsent()">继续发送未成功</button>
             </div>
             <div class="status" id="log">等待操作...</div>
           </div>
@@ -267,6 +303,7 @@ HTML_PAGE = r"""<!doctype html>
 let contacts = [];
 let attachments = [];
 let activeEditorId = 'editor';
+let importInfo = null;
 
 function $(id) { return document.getElementById(id); }
 function log(text) { $('log').textContent += "\\n" + text; $('log').scrollTop = $('log').scrollHeight; }
@@ -387,9 +424,56 @@ async function api(path, data = null) {
 async function selectContactsFile() {
   try {
     const result = await api('/api/select_contacts_file', {});
+    importInfo = result;
+    renderImportOptions(result);
     contacts = result.contacts;
     renderContacts();
     $('log').textContent = `已读取 ${contacts.length} 条客户记录：${result.file}`;
+  } catch (err) { alert(err.message); }
+}
+
+function columnLabel(header, index) {
+  return `${index + 1}列 / ${escapeHtml(header)}`;
+}
+
+function fillColumnSelect(selectId, headers, selected) {
+  $(selectId).innerHTML = (headers || []).map((header, index) =>
+    `<option value="${escapeHtml(header)}" ${header === selected ? 'selected' : ''}>${columnLabel(header, index)}</option>`
+  ).join('');
+}
+
+function renderImportOptions(info) {
+  $('importOptions').style.display = 'flex';
+  const sheets = info.sheets || [];
+  $('sheetSelect').innerHTML = sheets.map(sheet =>
+    `<option value="${escapeHtml(sheet.name)}" ${sheet.name === info.active_sheet ? 'selected' : ''}>${escapeHtml(sheet.name)}</option>`
+  ).join('');
+  $('sheetSelect').disabled = sheets.length <= 1;
+  fillColumnSelect('emailColumn', info.headers || [], info.email_column);
+  fillColumnSelect('nameColumn', info.headers || [], info.name_column);
+}
+
+async function refreshSheetColumns() {
+  if (!importInfo) return;
+  try {
+    const result = await api('/api/contact_columns', {sheet_name: $('sheetSelect').value});
+    importInfo = {...importInfo, ...result};
+    renderImportOptions(importInfo);
+  } catch (err) { alert(err.message); }
+}
+
+async function loadContactsFromSelection() {
+  if (!importInfo) return alert('请先选择 Excel/CSV 客户表。');
+  try {
+    const result = await api('/api/load_contacts', {
+      sheet_name: $('sheetSelect').value,
+      email_column: $('emailColumn').value,
+      name_column: $('nameColumn').value
+    });
+    importInfo = {...importInfo, ...result};
+    contacts = result.contacts;
+    renderContacts();
+    $('log').textContent = `已按当前 Sheet/列设置读取 ${contacts.length} 条客户记录。`;
   } catch (err) { alert(err.message); }
 }
 
@@ -400,10 +484,18 @@ function renderContacts() {
       <td>${c.excel_row}</td>
       <td>${escapeHtml(c.name)}</td>
       <td>${escapeHtml(c.email)}</td>
-      <td>${c.valid ? '有效' : '无效'}</td>
+      <td title="${escapeHtml(c.last_error || '')}">${contactStatusText(c)}</td>
     </tr>
   `).join('');
   updateCount();
+}
+
+function contactStatusText(c) {
+  if (!c.valid) return '无效';
+  if (c.send_status === 'sent') return '已发送';
+  if (c.send_status === 'failed') return `失败：${escapeHtml(c.last_error || '')}`;
+  if (c.send_status === 'sending') return '发送中';
+  return '未发送';
 }
 
 function updateCount() {
@@ -430,16 +522,66 @@ function smtpSettings() {
     security: $('smtpSecurity').value,
     user: $('smtpUser').value.trim(),
     password: $('smtpPass').value,
-    sender_name: $('senderName').value.trim()
+    sender_name: $('senderName').value.trim(),
+    save_sent: $('saveSent').checked,
+    imap_server: $('imapServer').value.trim(),
+    imap_port: Number($('imapPort').value || 993)
   };
+}
+
+function appSettings() {
+  return {
+    ...smtpSettings(),
+    signature_html: $('signatureEditor').innerHTML || '<p><br></p>'
+  };
+}
+
+function truthySetting(value, defaultValue = true) {
+  if (value === undefined || value === null || value === '') return defaultValue;
+  return ['true', '1', 'yes', 'on'].includes(String(value).toLowerCase());
+}
+
+function applySettings(settings) {
+  if (!settings) return;
+  $('smtpServer').value = settings.server || 'smtp.263.net';
+  $('smtpPort').value = settings.port || '465';
+  $('smtpSecurity').value = settings.security || 'SSL';
+  $('smtpUser').value = settings.user || '';
+  $('smtpPass').value = settings.password || '';
+  $('senderName').value = settings.sender_name || 'Spyro043';
+  $('saveSent').checked = truthySetting(settings.save_sent, true);
+  $('imapServer').value = settings.imap_server || 'imap.263.net';
+  $('imapPort').value = settings.imap_port || '993';
+  $('signatureEditor').innerHTML = settings.signature_html || '<p><br></p>';
+}
+
+async function loadSettings() {
+  try {
+    const result = await api('/api/settings');
+    applySettings(result.settings);
+  } catch (err) {
+    log('读取配置失败：' + err.message);
+  }
+}
+
+async function saveSettings(showAlert = true) {
+  try {
+    await api('/api/settings', {smtp: appSettings()});
+    if (showAlert) alert('配置已保存，下次打开会自动填写。');
+  } catch (err) {
+    alert('保存配置失败：' + err.message);
+  }
 }
 
 async function testLogin() {
   try {
     await api('/api/test_login', {smtp: smtpSettings()});
+    await saveSettings(false);
     alert('SMTP 登录成功。');
   } catch (err) { alert('SMTP 登录失败：' + err.message); }
 }
+
+window.addEventListener('DOMContentLoaded', loadSettings);
 
 async function attachmentsPayload() {
   const payload = [];
@@ -451,6 +593,17 @@ async function attachmentsPayload() {
 }
 
 function selectedContacts() { return contacts.filter(c => c.valid && c.selected); }
+function resumableContacts() { return contacts.filter(c => c.valid && c.selected && c.send_status !== 'sent'); }
+
+function updateContactResults(results) {
+  for (const result of results || []) {
+    const contact = contacts.find(c => c.excel_row === result.excel_row && c.email === result.email);
+    if (!contact) continue;
+    contact.send_status = result.ok ? 'sent' : 'failed';
+    contact.last_error = result.error || '';
+  }
+  renderContacts();
+}
 
 function normalizedHtml(editor) {
   const html = editor.innerHTML.trim();
@@ -522,6 +675,53 @@ async function sendSelected() {
     $('log').textContent = result.log.join('\\n');
   } catch (err) { log('发送失败：' + err.message); }
 }
+async function sendContacts(targets, confirmText) {
+  if (!targets.length) return alert('没有需要发送的有效客户。');
+  if (!confirm(confirmText(targets.length))) return;
+  try {
+    targets.forEach(c => { c.send_status = 'sending'; c.last_error = ''; });
+    renderContacts();
+    $('log').textContent = '开始发送...';
+    const result = await api('/api/send', {
+      smtp: smtpSettings(),
+      contacts: targets,
+      subject_template: $('subject').value,
+      salutation_template: $('salutation').value,
+      body_html: combinedBodyHtml(),
+      body_text: combinedBodyText(),
+      delay: Number($('delay').value || 2),
+      attachments: await attachmentsPayload()
+    });
+    updateContactResults(result.results || []);
+    for (const contact of targets) {
+      if (contact.send_status === 'sending') contact.send_status = 'failed';
+      if (contact.send_status === 'failed' && !contact.last_error) contact.last_error = '本次未发送，点击继续发送未成功可重试';
+    }
+    renderContacts();
+    $('log').textContent = (result.log || []).join('\\n');
+  } catch (err) {
+    targets.forEach(c => {
+      if (c.send_status === 'sending') {
+        c.send_status = 'failed';
+        c.last_error = err.message;
+      }
+    });
+    renderContacts();
+    log('发送失败：' + err.message);
+  }
+}
+
+async function sendSelected() {
+  const selected = selectedContacts();
+  if (!selected.length) return alert('请先选择有效客户。');
+  await sendContacts(selected, count => `确认通过 SMTP 直接发送 ${count} 封邮件？`);
+}
+
+async function resumeUnsent() {
+  const pending = resumableContacts();
+  if (!pending.length) return alert('当前勾选客户里没有未成功的邮件。');
+  await sendContacts(pending, count => `继续发送 ${count} 封未成功/未发送邮件？已发送成功的不会重复发送。`);
+}
 </script>
 </body>
 </html>
@@ -531,6 +731,7 @@ async function sendSelected() {
 class MailStudioState:
     def __init__(self):
         self.contacts_path = ""
+        self.active_sheet = ""
         self.temp_dir = tempfile.mkdtemp(prefix="foxmail_mail_studio_")
 
 
@@ -550,6 +751,130 @@ def parse_json_body(handler):
     length = int(handler.headers.get("Content-Length", "0"))
     raw = handler.rfile.read(length)
     return json.loads(raw.decode("utf-8")) if raw else {}
+
+
+def settings_file_path():
+    base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    folder = os.path.join(base, "FoxmailMailStudio")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, "settings.json")
+
+
+def load_settings():
+    settings = dict(DEFAULT_SETTINGS)
+    path = settings_file_path()
+    if not os.path.exists(path):
+        return settings
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            saved = json.load(handle)
+        if isinstance(saved, dict):
+            for key in DEFAULT_SETTINGS:
+                if key in saved:
+                    settings[key] = str(saved[key])
+    except (OSError, json.JSONDecodeError):
+        return settings
+    return settings
+
+
+def save_settings(settings):
+    clean = dict(DEFAULT_SETTINGS)
+    for key in DEFAULT_SETTINGS:
+        if key in settings:
+            clean[key] = str(settings.get(key) or "")
+    with open(settings_file_path(), "w", encoding="utf-8") as handle:
+        json.dump(clean, handle, ensure_ascii=False, indent=2)
+    return clean
+
+
+def parse_imap_mailbox_name(line):
+    if not line:
+        return None
+    if isinstance(line, str):
+        line = line.encode("utf-8", "ignore")
+    parts = line.rsplit(b" ", 1)
+    if not parts:
+        return None
+    name = parts[-1].strip()
+    if name.startswith(b'"') and name.endswith(b'"') and len(name) >= 2:
+        name = name[1:-1]
+    return name or None
+
+
+def find_sent_mailbox(imap):
+    status, folders = imap.list()
+    folders = folders or []
+    for line in folders:
+        if line and b"\\Sent" in line:
+            mailbox = parse_imap_mailbox_name(line)
+            if mailbox:
+                return mailbox
+
+    preferred_names = [
+        b"Sent",
+        b"Sent Messages",
+        b"INBOX.Sent",
+        b"INBOX/Sent",
+        "&XfJT0ZAB-".encode("ascii"),  # 已发送
+        "&XfJT0ZAB- &kK5O9g-".encode("ascii"),  # 已发送 邮件
+    ]
+    listed = [parse_imap_mailbox_name(line) for line in folders]
+    listed = [name for name in listed if name]
+    listed_lower = {name.lower(): name for name in listed}
+    for name in preferred_names:
+        if name.lower() in listed_lower:
+            return listed_lower[name.lower()]
+
+    for name in preferred_names:
+        try:
+            status, _ = imap.select(name, readonly=True)
+            if status == "OK":
+                imap.close()
+                return name
+        except imaplib.IMAP4.error:
+            continue
+    return None
+
+
+def should_save_sent(smtp_cfg):
+    return str(smtp_cfg.get("save_sent", "true")).lower() in ("true", "1", "yes", "on")
+
+
+class SentMailboxSession:
+    def __init__(self, smtp_cfg):
+        self.smtp_cfg = smtp_cfg
+        self.enabled = should_save_sent(smtp_cfg)
+        self.imap = None
+        self.mailbox = None
+
+    def __enter__(self):
+        if not self.enabled:
+            return self
+        server = self.smtp_cfg.get("imap_server") or "imap.263.net"
+        port = int(self.smtp_cfg.get("imap_port") or 993)
+        self.imap = imaplib.IMAP4_SSL(server, port)
+        self.imap.login(self.smtp_cfg["user"], self.smtp_cfg["password"])
+        self.mailbox = find_sent_mailbox(self.imap)
+        if not self.mailbox:
+            raise RuntimeError("没有找到 IMAP 已发送文件夹")
+        return self
+
+    def append(self, message):
+        if not self.enabled:
+            return None
+        status, data = self.imap.append(self.mailbox, "\\Seen", imaplib.Time2Internaldate(time.time()), bytes(message))
+        if status != "OK":
+            detail = data[0].decode("utf-8", "ignore") if data else "unknown"
+            raise RuntimeError(f"保存到已发送失败：{detail}")
+        return self.mailbox.decode("utf-8", "ignore") if isinstance(self.mailbox, bytes) else str(self.mailbox)
+
+    def __exit__(self, _exc_type, _exc, _tb):
+        if self.imap:
+            try:
+                self.imap.logout()
+            except imaplib.IMAP4.error:
+                pass
+        return False
 
 
 def choose_file_dialog():
@@ -592,10 +917,88 @@ def choose_save_eml_dialog(default_name):
     return holder["path"]
 
 
-def contacts_from_file(path):
-    headers, rows = read_contacts(path)
+def xlsx_sheet_infos(path):
+    with zipfile.ZipFile(path) as zf:
+        workbook = ET.fromstring(zf.read("xl/workbook.xml"))
+        rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
+    ns = {
+        "a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
+        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+        "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
+    }
+    rel_targets = {}
+    for rel in rels.findall("rel:Relationship", ns):
+        target = rel.attrib.get("Target", "").lstrip("/")
+        if target and not target.startswith("xl/"):
+            target = "xl/" + target
+        rel_targets[rel.attrib.get("Id")] = target.replace("\\", "/")
+
+    sheets = []
+    for index, sheet in enumerate(workbook.findall("a:sheets/a:sheet", ns)):
+        rel_id = sheet.attrib.get("{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id")
+        name = sheet.attrib.get("name") or f"Sheet{index + 1}"
+        path_in_zip = rel_targets.get(rel_id)
+        if path_in_zip:
+            sheets.append({"name": name, "index": index, "path": path_in_zip})
+    if not sheets:
+        raise ValueError("Excel 文件中没有可读取的工作表。")
+    return sheets
+
+
+def read_xlsx_sheet(path, sheet_name=None):
+    sheets = xlsx_sheet_infos(path)
+    selected = sheets[0]
+    if sheet_name:
+        selected = next((sheet for sheet in sheets if sheet["name"] == sheet_name), selected)
+    with zipfile.ZipFile(path) as zf:
+        shared_strings = read_shared_strings(zf)
+        sheet_xml = zf.read(selected["path"])
+    root = ET.fromstring(sheet_xml)
+    ns = {"a": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+    table = []
+    for row in root.findall(".//a:sheetData/a:row", ns):
+        values_by_index = {}
+        max_index = -1
+        for cell in row.findall("a:c", ns):
+            index = column_letters_to_index(cell.attrib.get("r", "A1"))
+            values_by_index[index] = cell_value(cell, shared_strings)
+            max_index = max(max_index, index)
+        if max_index >= 0:
+            values = [values_by_index.get(i, "") for i in range(max_index + 1)]
+            if any(str(value).strip() for value in values):
+                table.append(values)
+    headers, rows = rows_from_table(table)
+    return headers, rows, selected["name"], sheets
+
+
+def contact_source_metadata(path, sheet_name=None):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".xlsx":
+        headers, rows, active_sheet, sheets = read_xlsx_sheet(path, sheet_name)
+    elif ext == ".csv":
+        headers, rows = read_csv_file(path)
+        active_sheet = "CSV"
+        sheets = [{"name": "CSV", "index": 0, "path": ""}]
+    else:
+        raise ValueError("目前支持 .xlsx 和 .csv 文件。")
     email_col = detect_email_column(headers, rows)
     name_col = detect_name_column(headers)
+    return {
+        "headers": headers,
+        "rows": rows,
+        "active_sheet": active_sheet,
+        "sheets": sheets,
+        "email_column": email_col,
+        "name_column": name_col,
+    }
+
+
+def contacts_from_file(path, sheet_name=None, email_col=None, name_col=None):
+    source = contact_source_metadata(path, sheet_name)
+    headers = source["headers"]
+    rows = source["rows"]
+    email_col = email_col if email_col in headers else source["email_column"]
+    name_col = name_col if name_col in headers else source["name_column"]
     contacts = []
     for index, row in enumerate(rows):
         email = row.get(email_col, "").strip()
@@ -610,6 +1013,23 @@ def contacts_from_file(path):
             "selected": valid,
         })
     return contacts
+
+
+def contacts_payload(path, sheet_name=None, email_col=None, name_col=None):
+    source = contact_source_metadata(path, sheet_name)
+    headers = source["headers"]
+    email_col = email_col if email_col in headers else source["email_column"]
+    name_col = name_col if name_col in headers else source["name_column"]
+    contacts = contacts_from_file(path, source["active_sheet"], email_col, name_col)
+    return {
+        "file": path,
+        "sheets": [{"name": sheet["name"], "index": sheet["index"]} for sheet in source["sheets"]],
+        "active_sheet": source["active_sheet"],
+        "headers": headers,
+        "email_column": email_col,
+        "name_column": name_col,
+        "contacts": contacts,
+    }
 
 
 def html_body_for_contact(contact, salutation_template, body_html):
@@ -640,11 +1060,101 @@ def write_attachment_files(attachments):
     return paths
 
 
+def send_mail_batch(payload):
+    smtp_cfg = payload["smtp"]
+    contacts = payload.get("contacts", [])
+    attachment_paths = write_attachment_files(payload.get("attachments", []))
+    log_lines = []
+    results = []
+
+    try:
+        smtp = open_smtp_connection(smtp_cfg["server"], int(smtp_cfg["port"]), smtp_cfg["security"])
+        smtp.login(smtp_cfg["user"], smtp_cfg["password"])
+    except Exception as exc:
+        error_text = f"SMTP 连接/登录失败：{exc}"
+        log_lines.append(error_text)
+        for contact in contacts:
+            results.append({
+                "excel_row": contact.get("excel_row"),
+                "email": contact.get("email"),
+                "ok": False,
+                "error": error_text,
+            })
+        return {"ok": True, "log": log_lines, "results": results}
+
+    sent_session = SentMailboxSession(smtp_cfg)
+    sent_setup_error = None
+    if sent_session.enabled:
+        try:
+            sent_session.__enter__()
+        except Exception as exc:
+            sent_setup_error = exc
+            sent_session.enabled = False
+
+    try:
+        for index, contact in enumerate(contacts, start=1):
+            subject = render_template(payload["subject_template"], contact["row"], contact["email"], contact["name"])
+            plain = plain_body_for_contact(contact, payload["salutation_template"], payload.get("body_text", ""))
+            html_body = html_body_for_contact(contact, payload["salutation_template"], payload.get("body_html", ""))
+            try:
+                message = build_smtp_message(
+                    smtp_cfg["user"],
+                    smtp_cfg.get("sender_name", ""),
+                    contact["email"],
+                    subject,
+                    plain,
+                    html_body,
+                    attachment_paths,
+                )
+                smtp.send_message(message)
+            except Exception as exc:
+                error_text = str(exc)
+                log_lines.append(f"发送失败 {index}/{len(contacts)}：{contact['email']}，原因：{error_text}")
+                results.append({
+                    "excel_row": contact.get("excel_row"),
+                    "email": contact.get("email"),
+                    "ok": False,
+                    "error": error_text,
+                })
+                break
+
+            log_line = f"已发送 {index}/{len(contacts)}：{contact['email']}"
+            if should_save_sent(smtp_cfg):
+                if sent_setup_error:
+                    log_line += f"，但保存到已发送失败：{sent_setup_error}"
+                else:
+                    try:
+                        mailbox = sent_session.append(message)
+                        if mailbox:
+                            log_line += f"，已保存到已发送：{mailbox}"
+                    except Exception as sent_exc:
+                        log_line += f"，但保存到已发送失败：{sent_exc}"
+            log_lines.append(log_line)
+            results.append({
+                "excel_row": contact.get("excel_row"),
+                "email": contact.get("email"),
+                "ok": True,
+                "error": "",
+            })
+            time.sleep(max(0, float(payload.get("delay") or 0)))
+    finally:
+        sent_session.__exit__(None, None, None)
+        try:
+            smtp.quit()
+        except Exception:
+            pass
+
+    return {"ok": True, "log": log_lines, "results": results}
+
+
 class MailStudioHandler(BaseHTTPRequestHandler):
     def log_message(self, _format, *_args):
         return
 
     def do_GET(self):
+        if self.path == "/api/settings":
+            json_response(self, {"settings": load_settings()})
+            return
         if self.path == "/" or self.path.startswith("/?"):
             body = HTML_PAGE.encode("utf-8")
             self.send_response(200)
@@ -663,10 +1173,47 @@ class MailStudioHandler(BaseHTTPRequestHandler):
                     json_response(self, {"error": "未选择文件"}, 400)
                     return
                 STATE.contacts_path = path
-                json_response(self, {"file": path, "contacts": contacts_from_file(path)})
+                payload = contacts_payload(path)
+                STATE.active_sheet = payload["active_sheet"]
+                json_response(self, payload)
                 return
 
             payload = parse_json_body(self)
+            if self.path == "/api/contact_columns":
+                if not STATE.contacts_path:
+                    json_response(self, {"error": "请先选择客户文件"}, 400)
+                    return
+                info = contact_source_metadata(STATE.contacts_path, payload.get("sheet_name") or STATE.active_sheet)
+                STATE.active_sheet = info["active_sheet"]
+                json_response(self, {
+                    "file": STATE.contacts_path,
+                    "sheets": [{"name": sheet["name"], "index": sheet["index"]} for sheet in info["sheets"]],
+                    "active_sheet": info["active_sheet"],
+                    "headers": info["headers"],
+                    "email_column": info["email_column"],
+                    "name_column": info["name_column"],
+                })
+                return
+
+            if self.path == "/api/load_contacts":
+                if not STATE.contacts_path:
+                    json_response(self, {"error": "请先选择客户文件"}, 400)
+                    return
+                result = contacts_payload(
+                    STATE.contacts_path,
+                    payload.get("sheet_name") or STATE.active_sheet,
+                    payload.get("email_column"),
+                    payload.get("name_column"),
+                )
+                STATE.active_sheet = result["active_sheet"]
+                json_response(self, result)
+                return
+
+            if self.path == "/api/settings":
+                settings = save_settings(payload.get("smtp", {}))
+                json_response(self, {"ok": True, "settings": settings})
+                return
+
             if self.path == "/api/test_login":
                 smtp_cfg = payload["smtp"]
                 with open_smtp_connection(smtp_cfg["server"], int(smtp_cfg["port"]), smtp_cfg["security"]) as smtp:
@@ -713,27 +1260,53 @@ class MailStudioHandler(BaseHTTPRequestHandler):
                 return
 
             if self.path == "/api/send":
+                json_response(self, send_mail_batch(payload))
+                return
+
+            if self.path == "/api/send":
                 smtp_cfg = payload["smtp"]
                 attachment_paths = write_attachment_files(payload.get("attachments", []))
                 log_lines = []
                 with open_smtp_connection(smtp_cfg["server"], int(smtp_cfg["port"]), smtp_cfg["security"]) as smtp:
                     smtp.login(smtp_cfg["user"], smtp_cfg["password"])
-                    for index, contact in enumerate(payload["contacts"], start=1):
-                        subject = render_template(payload["subject_template"], contact["row"], contact["email"], contact["name"])
-                        plain = plain_body_for_contact(contact, payload["salutation_template"], payload.get("body_text", ""))
-                        html_body = html_body_for_contact(contact, payload["salutation_template"], payload.get("body_html", ""))
-                        message = build_smtp_message(
-                            smtp_cfg["user"],
-                            smtp_cfg.get("sender_name", ""),
-                            contact["email"],
-                            subject,
-                            plain,
-                            html_body,
-                            attachment_paths,
-                        )
-                        smtp.send_message(message)
-                        log_lines.append(f"已发送 {index}/{len(payload['contacts'])}：{contact['email']}")
-                        time.sleep(max(0, float(payload.get("delay") or 0)))
+                    sent_session = SentMailboxSession(smtp_cfg)
+                    sent_setup_error = None
+                    if sent_session.enabled:
+                        try:
+                            sent_session.__enter__()
+                        except Exception as exc:
+                            sent_setup_error = exc
+                            sent_session.enabled = False
+                    try:
+                        for index, contact in enumerate(payload["contacts"], start=1):
+                            subject = render_template(payload["subject_template"], contact["row"], contact["email"], contact["name"])
+                            plain = plain_body_for_contact(contact, payload["salutation_template"], payload.get("body_text", ""))
+                            html_body = html_body_for_contact(contact, payload["salutation_template"], payload.get("body_html", ""))
+                            message = build_smtp_message(
+                                smtp_cfg["user"],
+                                smtp_cfg.get("sender_name", ""),
+                                contact["email"],
+                                subject,
+                                plain,
+                                html_body,
+                                attachment_paths,
+                            )
+                            smtp.send_message(message)
+                            log_line = f"已发送 {index}/{len(payload['contacts'])}：{contact['email']}"
+                            if should_save_sent(smtp_cfg):
+                                if sent_setup_error:
+                                    log_line += f"，但保存到已发送失败：{sent_setup_error}"
+                                else:
+                                    try:
+                                        mailbox = sent_session.append(message)
+                                        if mailbox:
+                                            log_line += f"，已保存到已发送：{mailbox}"
+                                    except Exception as sent_exc:
+                                        log_line += f"，但保存到已发送失败：{sent_exc}"
+                            log_lines.append(log_line)
+                            time.sleep(max(0, float(payload.get("delay") or 0)))
+                    finally:
+                        sent_session.__exit__(None, None, None)
                 json_response(self, {"ok": True, "log": log_lines})
                 return
 
